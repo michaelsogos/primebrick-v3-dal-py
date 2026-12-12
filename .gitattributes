@@ -1,0 +1,4 @@
+# Byte fidelity matters here too: this package implements wire-format
+# contracts (ext-json codec) measured against byte-exact golden vectors.
+# LF everywhere, enforced at construction — never by convention.
+* text=auto eol=lf
