@@ -17,6 +17,7 @@ requires-python = ">=3.11"
 # Fixed pins only — docs/ai/package-versioning.md. No runtime dependencies
 # yet: the sql-generation surface measures generated text, not execution.
 dependencies = [
+    "tzdata==2026.6",
 ]
 
 [project.urls]
