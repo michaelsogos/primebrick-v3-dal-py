@@ -50,6 +50,11 @@ class NotFoundErrorDal(Exception):
     code = "NOT_FOUND"
 
 
+class MultipleRowsErrorDal(Exception):
+    js_name = "MultipleRowsError"
+    code = "MULTIPLE_ROWS"
+
+
 # ─── entity meta model (executor-facing, declaration-order preserving) ─────
 
 class WriteColumn:
@@ -607,3 +612,196 @@ def _execute_pg(conn, sql: str, vals: list):
     # list in order of appearance, 1-based slot reference.
     rebound = [vals[i - 1] for i in order]
     return conn.execute(translated, rebound)
+
+
+# ─── the read operations ────────────────────────────────────────────────────
+# Behavioral mirror of the reference read-path: the SQL is built inline like
+# the write side (executor-owned, semantically faithful — byte-exactness of
+# SELECT text is the sqlgen surface's contract, never this one's). What is
+# contractual here: scoping, hydration, error vocabulary, projection shape.
+
+import re as _re
+
+UUID_V7_RE = _re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$", _re.IGNORECASE)
+
+
+def _select_list(meta: WriteEntityMeta) -> str:
+    return ", ".join(f'{meta.qualified}."{c.name}" AS "{c.name}"' for c in meta.columns)
+
+
+def _deleted_scope(meta: WriteEntityMeta, mode):
+    """deletedRecords scoping — EXCLUDED default (IS NULL), ONLY (IS NOT NULL),
+    INCLUDED no constraint; absent deleted_at column → no scoping at all."""
+    col = meta.col("deleted_at")
+    if col is None:
+        return None
+    q = f'{meta.qualified}."{col.name}"'
+    if mode == "ONLY":
+        return f"{q} IS NOT NULL"
+    if mode in (None, "EXCLUDED"):
+        return f"{q} IS NULL"
+    return None  # INCLUDED
+
+
+def _render_filters(meta: WriteEntityMeta, filters, vals: list) -> str | None:
+    """Serializable descriptor chain → WHERE fragment. The operand of each
+    filter prefixes ITS OWN fragment (first carries none) — exactly the
+    reference chaining rule. Scalar operators only in v1 (=,!=,<>,<,<=,>,>=,
+    ILIKE,LIKE,IS,IS NOT); IN/BETWEEN/expr are catalog-deepening debt."""
+    if not filters:
+        return None
+    expr = None
+    for f in filters:
+        col = meta.by_name(f["field"])
+        if col is None:
+            raise ValidationErrorDal(f"unknown filter column/property {f['field']}")
+        frag = f'{meta.qualified}."{col.name}" {f["op"]} ${len(vals) + 1}'
+        vals.append(f["value"])
+        operand = f.get("operand") or "AND"
+        expr = frag if expr is None else f"{expr} {operand} {frag}"
+    return expr
+
+
+def _render_sorting(meta: WriteEntityMeta, sorting) -> str | None:
+    if not sorting:
+        return None
+    parts = []
+    for srt in sorting:
+        col = meta.by_name(srt["field"])
+        if col is None:
+            raise ValidationErrorDal(f"unknown sort column/property {srt['field']}")
+        parts.append(f'{meta.qualified}."{col.name}" {srt["dir"]}')
+    return ", ".join(parts)
+
+
+def build_read_select(meta: WriteEntityMeta, *, filters=None, sorting=None, deleted_records=None,
+                      limit=None, offset=None, include_total_window=False, exists=False):
+    """One SELECT builder for every read op — (sql, vals) with $n placeholders
+    translated at the execution seam like the write side."""
+    vals: list = []
+    where_parts = []
+    scope = _deleted_scope(meta, deleted_records)
+    if scope:
+        where_parts.append(scope)
+    frag = _render_filters(meta, filters, vals)
+    if frag:
+        where_parts.append(frag)
+    where = f" WHERE {' AND '.join(where_parts)}" if where_parts else ""
+    if exists:
+        inner = f"SELECT 1 FROM {meta.qualified}{where}"
+        return f"SELECT EXISTS({inner}) AS \"exists\"", vals
+    projection = _select_list(meta)
+    if include_total_window:
+        projection += ', COUNT(*) OVER() AS "_total_records"'
+    sql = f"SELECT {projection} FROM {meta.qualified}{where}"
+    order = _render_sorting(meta, sorting)
+    if order:
+        sql += f" ORDER BY {order}"
+    if limit is not None:
+        sql += f" LIMIT {int(limit)}"
+    if offset is not None:
+        sql += f" OFFSET {int(offset)}"
+    return sql, vals
+
+
+def hydrate_value(col, value):
+    """Entity-level hydration funnel — the read twin of pgValueToJsValue.
+    Contract pins: uuid objects stringified (driver divergence documented in
+    W2); date columns hydrate as ISO strings, NEVER datetime (the reference
+    pin — date is not a Date); everything else passes through driver-native
+    (Decimal for numeric, datetime for timestamptz, dict for jsonb) — the
+    descriptor tagging is the testee projection's concern."""
+    if value is None:
+        return None
+    import uuid as _uuid_mod
+    from datetime import date as _date
+    if isinstance(value, _uuid_mod.UUID):
+        return str(value)
+    if col is not None and col.pg_type == "date" and isinstance(value, _date) and not isinstance(value, datetime):
+        return value.isoformat()
+    return value
+
+
+def hydrate_row(meta: WriteEntityMeta, raw_row: dict) -> dict:
+    """Full-row projection in select-list order (declaration order by
+    construction), surrogate id INCLUDED — reads return complete rows.
+    Unknown keys pass through unchanged (window totals, join/expr
+    projections carry no entity-column contract) — the reference rule."""
+    out = {}
+    for name, value in raw_row.items():
+        out[name] = hydrate_value(meta.by_name(name), value)
+    return out
+
+
+def _select_rows(conn, meta: WriteEntityMeta, *, filters=None, sorting=None, deleted_records=None,
+                 limit=None, offset=None, include_total_window=False) -> list:
+    sql, vals = build_read_select(meta, filters=filters, sorting=sorting, deleted_records=deleted_records,
+                                  limit=limit, offset=offset, include_total_window=include_total_window)
+    cur = _execute_pg(conn, sql, vals)
+    rows = [hydrate_row(meta, _row_to_dict(cur, row)) for row in cur.fetchall()]
+    return rows
+
+
+def execute_find_by_uuid(conn, meta: WriteEntityMeta, uuid_value, *, throw_if_not_found=True, deleted_records=None):
+    if not UUID_V7_RE.match(str(uuid_value)):
+        raise ValidationErrorDal(f"findByUUID on {meta.entity_class}: expected a uuid v7 value, got {uuid_value}")
+    uuid_col = meta.col("uuid")
+    rows = _select_rows(conn, meta, filters=[{"field": uuid_col.name, "op": "=", "value": str(uuid_value)}],
+                        deleted_records=deleted_records, limit=1)
+    if not rows:
+        if throw_if_not_found:
+            raise NotFoundErrorDal(f"No {meta.table} found with uuid {uuid_value}")
+        return None
+    return rows[0]
+
+
+def execute_find_by_id(conn, meta: WriteEntityMeta, id_value, *, throw_if_not_found=True, deleted_records=None):
+    pk = meta.col("id")
+    rows = _select_rows(conn, meta, filters=[{"field": pk.name, "op": "=", "value": int(id_value)}],
+                        deleted_records=deleted_records, limit=1)
+    if not rows:
+        if throw_if_not_found:
+            raise NotFoundErrorDal(f"No {meta.table} found with id {id_value}")
+        return None
+    if len(rows) > 1:
+        raise MultipleRowsErrorDal(f"Expected exactly 1 row, got {len(rows)} for {meta.table} with id {id_value}")
+    return rows[0]
+
+
+def execute_find(conn, meta: WriteEntityMeta, *, filters=None, sorting=None, throw_if_not_found=True,
+                 deleted_records=None):
+    rows = _select_rows(conn, meta, filters=filters, sorting=sorting, deleted_records=deleted_records, limit=1)
+    if not rows:
+        if throw_if_not_found:
+            raise NotFoundErrorDal(f"No {meta.table} found matching filters")
+        return None
+    return rows[0]
+
+
+def execute_find_all(conn, meta: WriteEntityMeta, *, filters=None, sorting=None, deleted_records=None):
+    return _select_rows(conn, meta, filters=filters, sorting=sorting, deleted_records=deleted_records)
+
+
+def execute_find_by_page(conn, meta: WriteEntityMeta, page: int, records_per_page: int, *, filters=None,
+                         sorting=None, deleted_records=None):
+    if page <= 0:
+        raise ValidationErrorDal("Cannot query with page number lower than 1")
+    if records_per_page <= 0:
+        raise ValidationErrorDal("Cannot query with records per page lower than 1")
+    rows = _select_rows(conn, meta, filters=filters, sorting=sorting, deleted_records=deleted_records,
+                        limit=records_per_page, offset=records_per_page * (page - 1),
+                        include_total_window=True)
+    total = 0
+    entities = []
+    for row in rows:
+        total = row.pop("_total_records", 0) or 0
+        entities.append(row)
+    return {"entities": entities, "total_records": int(total)}
+
+
+def execute_exists(conn, meta: WriteEntityMeta, *, filters=None, deleted_records=None) -> bool:
+    sql, vals = build_read_select(meta, filters=filters, deleted_records=deleted_records, exists=True)
+    cur = _execute_pg(conn, sql, vals)
+    row = cur.fetchone()
+    return bool(row[0]) if row else False
+
