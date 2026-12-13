@@ -1,7 +1,6 @@
 # primebrick-dal — Python implementation of the Primebrick DAL (dal-pg mirror).
 # Measured against primebrick-v3-fabric-spec golden vectors, never assumed.
-# Zero runtime dependencies in WP2 (sql-generation is pure text construction —
-# no PostgreSQL driver needed until migration-outcomes).
+# Runtime deps pinned since WP6 (migration-outcomes needs a real driver).
 
 [build-system]
 requires = ["setuptools==75.8.0"]
@@ -14,9 +13,13 @@ description = "Python implementation of the Primebrick data access layer (dal-pg
 readme = "README.md"
 license = { text = "MIT" }
 requires-python = ">=3.11"
-# Fixed pins only — docs/ai/package-versioning.md. No runtime dependencies
-# yet: the sql-generation surface measures generated text, not execution.
+# Fixed pins only — docs/ai/package-versioning.md.
+# psycopg[binary]==3.3.9: WP6 migration engine driver (3.3.10 skipped — 5 days
+# old at pin time, 7-day rule). cryptography: ed25519 manifest verify is engine
+# code (promoted from transitive in WP6). tzdata: WP5 IANA db for Windows.
 dependencies = [
+    "psycopg[binary]==3.3.9",
+    "cryptography==51.0.1",
     "tzdata==2026.6",
 ]
 
