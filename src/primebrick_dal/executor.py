@@ -1,0 +1,609 @@
+"""
+executor — the write-path execution engine of the python DAL.
+
+Orchestrates the behavioral write contract measured by the fabric-spec
+write-path surface: single-row add/update/delete/restore through psycopg on
+real PostgreSQL, with audit stamping, optimistic version guards, unique
+conflict enforcement, delta computation and audit-trail writes.
+
+The contract source is NEVER this file: it is
+`primebrick-v3-fabric-spec/golden/write-path/vectors.json` plus the reference
+semantics documented in `registry/divergence/`. Design invariants:
+
+- clock values are server-side (`clock_timestamp()` inline), never client;
+- PG error text propagates bare (`diag.message_primary`), never decorated;
+- typed client errors carry the exact reference vocabulary and codes;
+- the returned projection drops the surrogate `id` and follows declaration
+  order — key order is contract.
+"""
+
+from __future__ import annotations
+
+import json
+from datetime import datetime, timezone
+from decimal import Decimal
+
+from psycopg.types.json import Jsonb
+
+MAX_SAFE_INTEGER = 2**53 - 1
+
+
+# ─── typed client errors — exact reference vocabulary ───────────────────────
+
+class ValidationErrorDal(Exception):
+    js_name = "ValidationError"
+    code = "VALIDATION"
+
+
+class MissingVersionErrorDal(Exception):
+    js_name = "MissingVersionError"
+    code = "ERR02"
+
+
+class RecordVanishedErrorDal(Exception):
+    js_name = "RecordVanishedError"
+    code = "ERR03"
+
+
+class NotFoundErrorDal(Exception):
+    js_name = "NotFoundError"
+    code = "NOT_FOUND"
+
+
+# ─── entity meta model (executor-facing, declaration-order preserving) ─────
+
+class WriteColumn:
+    def __init__(self, name, pg_type="text", role=None, unique=False, key=False):
+        self.name = name
+        self.pg_type = pg_type
+        self.role = role  # None|"id"|"uuid"|"created_at"|"created_by"|"updated_at"|"updated_by"|"version"|"deleted_at"|"deleted_by"
+        self.unique = unique
+        self.key = key
+
+
+class WriteEntityMeta:
+    """Declaration-order column inventory with audit roles — the python
+    mirror of the reference persistence meta for the write path."""
+
+    def __init__(self, entity_class, table, schema, columns, domain_order):
+        self.entity_class = entity_class
+        self.table = table
+        self.schema = schema
+        self.columns = list(columns)  # declaration order, WriteColumn
+        self.domain_order = list(domain_order)  # writable field names, declaration order
+
+    @property
+    def qualified(self):
+        return f'"{self.schema}"."{self.table}"'
+
+    def col(self, role):
+        for c in self.columns:
+            if c.role == role:
+                return c
+        return None
+
+    def by_name(self, name):
+        for c in self.columns:
+            if c.name == name:
+                return c
+        return None
+
+    @property
+    def unique_domain(self):
+        return [c for c in self.columns if c.unique and c.name in self.domain_order]
+
+
+# ─── JS-semantics helpers ───────────────────────────────────────────────────
+
+def js_iso(dt: datetime) -> str:
+    """JS Date#toISOString mirror: UTC, milliseconds exactly 3 digits, Z suffix."""
+    if dt.tzinfo is not None:
+        dt = dt.astimezone(timezone.utc)
+    ms = dt.microsecond // 1000
+    return dt.strftime("%Y-%m-%dT%H:%M:%S.") + f"{ms:03d}Z"
+
+
+def bigint_to_number(val):
+    """Mirror of the reference delta conversion: bigint→number when safe,
+    decimal-string when precision would be lost; recursive in containers;
+    datetimes become JS-ISO strings (jsonb can only carry json values)."""
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, int):
+        return val if abs(val) <= MAX_SAFE_INTEGER else str(val)
+    if isinstance(val, datetime):
+        return js_iso(val)
+    if isinstance(val, Decimal):
+        return str(val)
+    # uuid.UUID arrives from the driver as an object where the reference
+    # driver yields plain strings — jsonb can only carry the string form
+    if type(val).__name__ == "UUID":
+        return str(val)
+    if isinstance(val, list):
+        return [bigint_to_number(x) for x in val]
+    if isinstance(val, dict):
+        return {k: bigint_to_number(v) for k, v in val.items()}
+    return val
+
+
+def _json_eq(a, b) -> bool:
+    return json.dumps(a, sort_keys=True, default=str) == json.dumps(b, sort_keys=True, default=str)
+
+
+def calculate_delta(old: dict, new: dict) -> dict:
+    """Per-key {old,new} over the keys of `new`; a key enters the delta when
+    its json serialization differs. Keys absent in `old` carry only `new`
+    (the reference drops undefined values at serialization time)."""
+    delta = {}
+    for key in new:
+        has_old = key in old
+        old_val = bigint_to_number(old.get(key)) if has_old else None
+        new_val = bigint_to_number(new.get(key))
+        if not has_old or not _json_eq(old_val, new_val):
+            entry = {}
+            if has_old:
+                entry["old"] = old_val
+            entry["new"] = new_val
+            # key order inside the entry: the reference emits {old,new} when
+            # both exist — insertion order matters (key-order is contract)
+            if has_old and "old" in entry and "new" in entry:
+                entry = {"old": entry["old"], "new": entry["new"]}
+            delta[key] = entry
+    return delta
+
+
+def calculate_delta_with_forced(old: dict, new: dict, force_fields) -> dict:
+    delta = calculate_delta(old, new)
+    for key in force_fields:
+        if key not in delta and key in new:
+            delta[key] = {
+                "old": bigint_to_number(old.get(key)),
+                "new": bigint_to_number(new.get(key)),
+            }
+    return delta
+
+
+# ─── audit write ────────────────────────────────────────────────────────────
+
+def resolve_actor_name(conn, actor: str):
+    """Textual actors carry themselves; uuid-shaped actors would resolve
+    through user_profiles — the v1 contract surface uses textual actors only
+    (the profile-resolution path is a ledgered W3+ question)."""
+    import re
+    if re.match(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$", actor):
+        return None
+    return actor
+
+
+def write_audit_row(conn, meta: WriteEntityMeta, *, entity_id, entity_uuid, action, changed_by, version, delta):
+    """Mirror of makeTableAuditPort: a plain INSERT into `<table>_audit` with
+    changed_at stamped server-side via clock_timestamp(). entity_id is omitted
+    entirely when None (uuid-PK entities drop the column)."""
+    cols = []
+    vals = []
+    params = []
+
+    def push(col, value, inline=False):
+        cols.append(f'"{col}"')
+        if inline:
+            params.append("clock_timestamp()")
+        else:
+            vals.append(value)
+            params.append(f"${len(vals)}")
+
+    if entity_id is not None:
+        push("entity_id", entity_id)
+    push("entity_uuid", entity_uuid)
+    push("action", action)
+    push("changed_at", None, inline=True)
+    push("changed_by", changed_by)
+    push("changed_by_name", resolve_actor_name(conn, changed_by))
+    push("version", version)
+    cols.append('"delta"')
+    vals.append(Jsonb(delta))
+    params.append(f"${len(vals)}")
+
+    sql = (
+        f'INSERT INTO "{meta.schema}"."{meta.table}_audit" ({", ".join(cols)}) '
+        f'VALUES ({", ".join(params)})'
+    )
+    _execute_pg(conn, sql, vals)
+
+
+# ─── hydration + projection shaping ─────────────────────────────────────────
+
+def shape_result(meta: WriteEntityMeta, raw_row: dict) -> dict:
+    """The returned projection: declaration order, surrogate id EXCLUDED —
+    key order is contract. Values carry driver-native python types; the
+    descriptor tagging is the testee's projection concern."""
+    out = {}
+    for c in meta.columns:
+        if c.role == "id":
+            continue
+        if c.name in raw_row:
+            out[c.name] = raw_row[c.name]
+    return out
+
+
+def _row_to_dict(cur, row) -> dict:
+    return {desc[0]: row[i] for i, desc in enumerate(cur.description)}
+
+
+# ─── the write operations ───────────────────────────────────────────────────
+
+def execute_add(conn, meta: WriteEntityMeta, payload: dict, actor: str) -> dict:
+    keys = [k for k in payload.keys()]
+    keys = [k for k in keys if meta.by_name(k) is None or meta.by_name(k).role != "id"]
+
+    if len(keys) == 0:
+        raise ValidationErrorDal("add: no columns to insert (all undefined?)")
+
+    cols_sql = []
+    vals = []
+    params = []
+    attempted = {}
+
+    for k in keys:
+        col = meta.by_name(k)
+        if col is None:
+            raise ValidationErrorDal(f"add: unknown column/property {k}")
+        cols_sql.append(f'"{col.name}"')
+        vals.append(payload[k])
+        params.append(f"${len(vals)}")
+        attempted[k] = f"${len(vals)}"
+
+    # audit stamping — only when absent from the payload
+    for role in ("created_at", "updated_at"):
+        c = meta.col(role)
+        if c is not None and c.name not in keys:
+            cols_sql.append(f'"{c.name}"')
+            params.append("clock_timestamp()")
+    for role in ("created_by", "updated_by"):
+        c = meta.col(role)
+        if c is not None and c.name not in keys:
+            cols_sql.append(f'"{c.name}"')
+            vals.append(actor)
+            params.append(f"${len(vals)}")
+
+    returning_cols = [c.name for c in meta.columns]
+    returning = ", ".join(f'"{n}"' for n in returning_cols)
+
+    insert_sql = (
+        f'INSERT INTO {meta.qualified} ({", ".join(cols_sql)}) VALUES ({", ".join(params)})'
+    )
+
+    unique_cols = [c for c in meta.unique_domain if c.name in attempted]
+    if not unique_cols:
+        sql = f"{insert_sql}\n  RETURNING {returning}"
+        reporting = False
+    else:
+        reporting = True
+        whens_c = []
+        whens_k = []
+        preds = []
+        for c in unique_cols:
+            ref = attempted[c.name]
+            pred = f'(t."{c.name}" IS NOT DISTINCT FROM {ref} AND {ref}::text IS NOT NULL)'
+            whens_c.append(f"WHEN {pred} THEN '{c.name}'")
+            # params inside jsonb_build_object are polymorphic — psycopg sends
+            # str as unknown-type and inference fails there; explicit ::text
+            # reproduces the reference jsonb output exactly (divergence seam)
+            whens_k.append(f"WHEN {pred} THEN jsonb_build_object('{c.name}', {ref}::text)")
+            preds.append(pred)
+        cases = [
+            "         CASE " + " ".join(whens_c) + " END AS c_constraint",
+            "         CASE " + " ".join(whens_k) + " END AS c_keys",
+        ]
+        where_sql = "  WHERE " + ("\n    OR ".join(preds) if len(preds) > 1 else preds[0])
+        sql = (
+            "WITH ins AS (\n"
+            f"  {insert_sql}\n"
+            "  ON CONFLICT DO NOTHING\n"
+            f"  RETURNING {returning}\n"
+            "),\n"
+            "conflict AS (\n"
+            '  SELECT t."uuid" AS c_uuid, t."deleted_at" AS c_deleted_at,\n'
+            + ",\n".join(cases) + "\n"
+            f"  FROM {meta.qualified} t\n"
+            f"{where_sql}\n"
+            "  LIMIT 1\n"
+            "),\n"
+            "raised AS (\n"
+            "  SELECT public.pg_raise(\n"
+            "    CASE WHEN c.c_deleted_at IS NULL THEN 'ERR04' ELSE 'ERR05' END,\n"
+            f"    'add: unique constraint violation on {meta.entity_class}',\n"
+            "    jsonb_build_object(\n"
+            f"      'entity', '{meta.entity_class}',\n"
+            f"      'table', '{meta.schema}.{meta.table}',\n"
+            "      'uuid', c.c_uuid::text,\n"
+            "      'constraint', c.c_constraint,\n"
+            "      'keys', c.c_keys\n"
+            "    )::text\n"
+            "  ) AS _raised\n"
+            "  FROM conflict c\n"
+            ")\n"
+            "SELECT ins.* FROM ins WHERE NOT EXISTS (SELECT 1 FROM raised)"
+        )
+
+    # placeholder translation: psycopg uses %s — the generator emits $n PG-native;
+    # execution goes through the translation layer below.
+    cur = _execute_pg(conn, sql, vals)
+    rows = cur.fetchall()
+    if not rows:
+        # zero rows without a server raise: conflict-ignore semantics — out of v1 scope
+        raise NotFoundErrorDal(f"add: no row returned for {meta.entity_class}")
+    raw = _row_to_dict(cur, rows[0])
+
+    entity_id = raw.get("id")
+    entity_uuid = raw.get("uuid")
+    delta = calculate_delta({}, {c.name: raw.get(c.name) for c in meta.columns})
+    write_audit_row(
+        conn, meta,
+        entity_id=entity_id,
+        entity_uuid=str(entity_uuid) if entity_uuid is not None else "",
+        action="INSERT",
+        changed_by=actor,
+        version=raw.get("version", 1),
+        delta=delta,
+    )
+    return shape_result(meta, raw)
+
+
+def _disambiguate_zero_rows(conn, meta: WriteEntityMeta, conds: dict, expected_version, version_col: str):
+    """Zero rows after a guarded write: row exists → PG raises ERR01 verbatim;
+    row absent (even partially) → the typed reference errors client-side."""
+    where = " AND ".join(f'"{k}" = ${i+1}' for i, k in enumerate(conds))
+    vals = list(conds.values())
+    cur = _execute_pg(conn, f"SELECT 1 FROM {meta.qualified} WHERE {where} LIMIT 1", vals)
+    if len(cur.fetchall()) == 0:
+        for k, v in conds.items():
+            cur2 = _execute_pg(conn, f'SELECT 1 FROM {meta.qualified} WHERE "{k}" = $1 LIMIT 1', [v])
+            if len(cur2.fetchall()) > 0:
+                raise ValidationErrorDal(
+                    f"Entity {meta.entity_class}: identity mismatch — a row exists for {k} "
+                    "but the supplied identity fields do not converge on it."
+                )
+        raise RecordVanishedErrorDal(
+            f"Entity {meta.entity_class}: record vanished — the row was deleted by another writer between read and write."
+        )
+    raise_sql = (
+        "DO $$ BEGIN RAISE EXCEPTION 'Optimistic Concurrency Violation' USING ERRCODE = 'ERR01', "
+        f"DETAIL = 'The record exists but the provided version ({expected_version}) does not match the current version of {meta.entity_class}.'; END $$;"
+    )
+    _execute_pg(conn, raise_sql, [])
+    raise ValidationErrorDal(f"Entity {meta.entity_class}: disambiguation failed to raise ERR01")
+
+
+def _extract_version(meta: WriteEntityMeta, payload: dict):
+    if meta.col("version") is None:
+        return None
+    if "version" not in payload or payload.get("version") is None:
+        raise MissingVersionErrorDal(
+            f"Auditable entity write requires a 'version' field; entity {meta.entity_class} is auditable but no version was provided."
+        )
+    return payload["version"]
+
+
+def _preselect(conn, meta: WriteEntityMeta, uuid_value):
+    cur = _execute_pg(conn, f'SELECT * FROM {meta.qualified} WHERE "uuid" = $1', [uuid_value])
+    rows = cur.fetchall()
+    return _row_to_dict(cur, rows[0]) if rows else None
+
+
+def execute_update(conn, meta: WriteEntityMeta, payload: dict, actor: str) -> dict:
+    expected_version = _extract_version(meta, payload)
+    uuid_value = payload.get("uuid")
+
+    remaining = {k: v for k, v in payload.items() if k not in ("uuid", "version")}
+    user_fields = [k for k in meta.domain_order if k in remaining]
+    if len(user_fields) == 0:
+        raise ValidationErrorDal("update: no fields to update")
+
+    old = _preselect(conn, meta, uuid_value)
+
+    vals = [actor]
+    slots = {}
+    for k in user_fields:
+        slots[k] = len(vals) + 1
+        vals.append(remaining[k])
+    key_ix = len(vals) + 1
+    vals.append(uuid_value)
+    ver_ix = len(vals) + 1
+    vals.append(expected_version)
+
+    set_parts = [
+        '"updated_at" = clock_timestamp()',
+        '"updated_by" = $1',
+        '"version" = "version" + 1',
+    ]
+    for k in user_fields:
+        set_parts.append(f'"{k}" = ${slots[k]}')
+    set_sql = ", ".join(set_parts)
+
+    returning_cols = [c.name for c in meta.columns]
+    returning = ", ".join(f'"{n}"' for n in returning_cols)
+
+    unique_changed = [c for c in meta.unique_domain if c.name in user_fields]
+    conflict_cte = ""
+    not_exists = ""
+    if unique_changed:
+        whens_c = []
+        whens_k = []
+        preds = []
+        for c in unique_changed:
+            ix = slots[c.name]
+            pred = f'(t."{c.name}" IS NOT DISTINCT FROM ${ix} AND ${ix}::text IS NOT NULL)'
+            whens_c.append(f"WHEN {pred} THEN '{c.name}'")
+            whens_k.append(f"WHEN {pred} THEN jsonb_build_object('{c.name}', ${ix}::text)")
+            preds.append(pred)
+        cases = [
+            "         CASE " + " ".join(whens_c) + " END AS c_constraint",
+            "         CASE " + " ".join(whens_k) + " END AS c_keys",
+        ]
+        or_sql = " AND ".join(preds) if len(preds) == 1 else " OR ".join(preds)
+        conflict_cte = (
+            "conflict AS (\n"
+            '  SELECT t."uuid" AS c_uuid, t."deleted_at" AS c_deleted_at,\n'
+            + ",\n".join(cases) + "\n"
+            f"  FROM t0, {meta.qualified} t\n"
+            f'  WHERE t."uuid" IS DISTINCT FROM ${key_ix}\n'
+            f"    AND ({or_sql})\n"
+            "  LIMIT 1\n"
+            "),\n"
+            "raised AS (\n"
+            "  SELECT public.pg_raise(\n"
+            "    CASE WHEN c.c_deleted_at IS NULL THEN 'ERR04' ELSE 'ERR05' END,\n"
+            f"    'update: unique constraint violation on {meta.entity_class}',\n"
+            "    jsonb_build_object(\n"
+            f"      'entity', '{meta.entity_class}',\n"
+            f"      'table', '{meta.schema}.{meta.table}',\n"
+            "      'uuid', c.c_uuid::text,\n"
+            "      'constraint', c.c_constraint,\n"
+            "      'keys', c.c_keys\n"
+            "    )::text\n"
+            "  ) AS _raised\n"
+            "  FROM conflict c\n"
+            "),\n"
+        )
+        not_exists = "\n    AND NOT EXISTS (SELECT 1 FROM raised)"
+
+    sql = (
+        "WITH matched AS (\n"
+        f'  SELECT * FROM {meta.qualified} WHERE "uuid" = ${key_ix}\n'
+        "),\n"
+        "guard AS (\n"
+        "  SELECT public.pg_raise(\n"
+        "    'ERR10',\n"
+        "    'update: identity match resolved to multiple rows',\n"
+        "    jsonb_build_object(\n"
+        f"      'table', '\"{meta.schema}\".\"{meta.table}\"',\n"
+        f"      'match', jsonb_build_object('uuid', ${key_ix}::text)\n"
+        "    )::text\n"
+        "  ) AS _raised\n"
+        "  WHERE (SELECT count(*) FROM matched) > 1\n"
+        "),\n"
+        "t0 AS (\n"
+        f'  SELECT * FROM matched WHERE 1=1 AND "version" = ${ver_ix}\n'
+        "),\n"
+        f"{conflict_cte}"
+        "upd AS (\n"
+        f'  UPDATE {meta.qualified} SET {set_sql} WHERE "uuid" = ${key_ix} AND "version" = ${ver_ix}'
+        f"{not_exists}\n"
+        f"  RETURNING {returning}\n"
+        ")\n"
+        "SELECT * FROM upd"
+    )
+
+    cur = _execute_pg(conn, sql, vals)
+    rows = cur.fetchall()
+    if not rows:
+        _disambiguate_zero_rows(conn, meta, {"uuid": uuid_value}, expected_version, "version")
+    raw = _row_to_dict(cur, rows[0])
+
+    merged = dict(old or {})
+    merged.update({c.name: raw.get(c.name) for c in meta.columns})
+    forced = [r for r in ("updated_at", "updated_by") if meta.col(r) is not None]
+    delta = calculate_delta_with_forced(old or {}, merged, forced)
+    write_audit_row(
+        conn, meta,
+        entity_id=raw.get("id") or (old or {}).get("id"),
+        entity_uuid=str(raw.get("uuid") or ""),
+        action="UPDATE",
+        changed_by=actor,
+        version=raw.get("version", 1),
+        delta=delta,
+    )
+    return shape_result(meta, raw)
+
+
+def _execute_soft_write(conn, meta: WriteEntityMeta, payload: dict, actor: str, *, restoring: bool) -> dict:
+    opname = "restore" if restoring else "delete"
+    action = "RESTORE" if restoring else "SOFT_DELETE"
+    expected_version = _extract_version(meta, payload)
+    uuid_value = payload.get("uuid")
+
+    old = _preselect(conn, meta, uuid_value)
+
+    vals = [actor, actor, uuid_value, expected_version]
+    if restoring:
+        delete_set = '"deleted_at" = NULL, "deleted_by" = NULL'
+    else:
+        delete_set = '"deleted_at" = clock_timestamp(), "deleted_by" = $1'
+    returning_cols = [c.name for c in meta.columns]
+    returning = ", ".join(f'"{n}"' for n in returning_cols)
+
+    sql = (
+        "WITH matched AS (\n"
+        f'  SELECT * FROM {meta.qualified} WHERE "uuid" = $3\n'
+        "),\n"
+        "guard AS (\n"
+        "  SELECT public.pg_raise(\n"
+        "    'ERR10',\n"
+        f"    '{opname}: identity match resolved to multiple rows',\n"
+        "    jsonb_build_object(\n"
+        f"      'table', '\"{meta.schema}\".\"{meta.table}\"',\n"
+        "      'match', jsonb_build_object('uuid', $3::text)\n"
+        "    )::text\n"
+        "  ) AS _raised\n"
+        "  WHERE (SELECT count(*) FROM matched) > 1\n"
+        "),\n"
+        "w AS (\n"
+        f'  UPDATE {meta.qualified} SET {delete_set}, '
+        '"updated_at" = clock_timestamp(), "updated_by" = $2, "version" = "version" + 1 '
+        'WHERE "uuid" = $3 AND "version" = $4\n'
+        "    AND NOT EXISTS (SELECT 1 FROM guard)\n"
+        f"  RETURNING {returning}\n"
+        ")\n"
+        "SELECT * FROM w"
+    )
+
+    cur = _execute_pg(conn, sql, vals)
+    rows = cur.fetchall()
+    if not rows:
+        _disambiguate_zero_rows(conn, meta, {"uuid": uuid_value}, expected_version, "version")
+    raw = _row_to_dict(cur, rows[0])
+
+    merged = dict(old or {})
+    merged.update({c.name: raw.get(c.name) for c in meta.columns})
+    forced = [r for r in ("updated_at", "updated_by") if meta.col(r) is not None]
+    delta = calculate_delta_with_forced(old or {}, merged, forced)
+    write_audit_row(
+        conn, meta,
+        entity_id=raw.get("id") or (old or {}).get("id"),
+        entity_uuid=str(raw.get("uuid") or ""),
+        action=action,
+        changed_by=actor,
+        version=raw.get("version", 1),
+        delta=delta,
+    )
+    return shape_result(meta, raw)
+
+
+def execute_delete(conn, meta: WriteEntityMeta, payload: dict, actor: str) -> dict:
+    return _execute_soft_write(conn, meta, payload, actor, restoring=False)
+
+
+def execute_restore(conn, meta: WriteEntityMeta, payload: dict, actor: str) -> dict:
+    return _execute_soft_write(conn, meta, payload, actor, restoring=True)
+
+
+# ─── $n → %s placeholder translation (psycopg execution seam) ───────────────
+
+def _execute_pg(conn, sql: str, vals: list):
+    """The generators emit PG-native `$n` placeholders (the byte-exact
+    contract surface). psycopg speaks `%s` — translation happens ONLY at the
+    execution seam, never in the generated text. Inline fragments like
+    clock_timestamp() carry no placeholder and pass through untouched."""
+    import re
+
+    order = []
+
+    def repl(m):
+        order.append(int(m.group(1)))
+        return "%s"
+
+    translated = re.sub(r"\$(\d+)", repl, sql)
+    # $n references may repeat or reorder — rebuild the positional parameter
+    # list in order of appearance, 1-based slot reference.
+    rebound = [vals[i - 1] for i in order]
+    return conn.execute(translated, rebound)
