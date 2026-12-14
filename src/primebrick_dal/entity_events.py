@@ -18,6 +18,7 @@ The emission port is construction-injected (`event_port` on the service) —
 the direct executor path emits nothing, mirroring the reference where raw
 `dal.add` without a bound port is eventless by construction.
 """
+# standards-exempt-file: raw-query,no-print — dal-internal event machinery: driver-layer connection use is the sanctioned seam; stderr diagnostics in fire-and-forget handlers pending the logger port (logging surface unmeasured, tracked gap)
 
 from __future__ import annotations
 

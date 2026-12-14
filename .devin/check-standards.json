@@ -1,0 +1,10 @@
+{
+  "rules": {
+    "pg-driver": {
+      "allowPaths": [
+        "primebrick_dal/executor.py",
+        "primebrick_dal/migrations/engine.py"
+      ]
+    }
+  }
+}

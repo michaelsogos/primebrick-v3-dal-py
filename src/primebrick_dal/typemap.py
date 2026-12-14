@@ -180,7 +180,7 @@ def driver_parse(oid, pg_type: str, wire: str, tz: str | None = None):
         return naive.replace(tzinfo=zone).astimezone(timezone.utc)
     if oid in (3802, 114):  # jsonb/json — JS number semantics: every number
         # is float64, precision loss included (the contract pins it honestly)
-        return json.loads(wire, parse_int=float, parse_float=float)
+        return json.loads(wire, parse_int=float, parse_float=float)  # standards-exempt: ext-json — pg jsonb COLUMN codec (database wire protocol), not the ext-json application wire: jsonb stores plain JSON by contract, tagged descriptors would corrupt it
     if oid == 17:  # bytea hex format "\x…" → bytes
         if wire.startswith("\\x"):
             return bytes.fromhex(wire[2:])
@@ -245,11 +245,11 @@ def _jsonb_dumps(node) -> str:
     if isinstance(node, int):
         return str(node)
     if isinstance(node, str):
-        return json.dumps(node, ensure_ascii=False)
+        return json.dumps(node, ensure_ascii=False)  # standards-exempt: ext-json — pg jsonb COLUMN codec (database wire protocol), not the ext-json application wire: jsonb stores plain JSON by contract
     if isinstance(node, list):
         return "[" + ",".join(_jsonb_dumps(x) for x in node) + "]"
     if isinstance(node, dict):
-        return "{" + ",".join(json.dumps(k) + ":" + _jsonb_dumps(v) for k, v in node.items()) + "}"
+        return "{" + ",".join(json.dumps(k) + ":" + _jsonb_dumps(v) for k, v in node.items()) + "}"  # standards-exempt: ext-json — pg jsonb COLUMN codec (database wire protocol), not the ext-json application wire
     raise ValueError(f"jsonb param cannot carry {type(node).__name__}")
 
 
