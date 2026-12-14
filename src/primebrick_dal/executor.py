@@ -133,7 +133,7 @@ def bigint_to_number(val):
 
 
 def _json_eq(a, b) -> bool:
-    return json.dumps(a, sort_keys=True, default=str) == json.dumps(b, sort_keys=True, default=str)
+    return json.dumps(a, sort_keys=True, default=str) == json.dumps(b, sort_keys=True, default=str)  # standards-exempt: ext-json — internal audit-delta equality comparison, never leaves the process; only self-consistency matters, not wire bytes
 
 
 def calculate_delta(old: dict, new: dict) -> dict:
