@@ -51,14 +51,14 @@ def canonical_json(value) -> str:
     """Stable JSON: object keys sorted recursively so signatures are
     deterministic — byte-identical to the reference canonicalJson:
     compact separators, unicode raw (never ascii-escaped)."""
-    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False)  # standards-exempt: ext-json — MANIFEST signature canonicalization: a byte-exact contract with the TS reference canonicalJson, not application wire traffic
 
 
 def load_keyring(keys_path: str) -> list[TrustedKey]:
     if not os.path.exists(keys_path):
         return []
     with open(keys_path, encoding="utf-8") as f:
-        raw = json.load(f)
+        raw = json.load(f)  # standards-exempt: ext-json — local signed-artifact file read, never application wire traffic
     if not isinstance(raw, list):
         raise ManifestError("keys_invalid", f"{keys_path}: expected a JSON array")
     return [
@@ -76,7 +76,7 @@ def load_manifest(manifest_path: str):
     if not os.path.exists(manifest_path):
         return None
     with open(manifest_path, encoding="utf-8") as f:
-        return json.load(f)
+        return json.load(f)  # standards-exempt: ext-json — local signed-artifact file read, never application wire traffic
 
 
 def verify_manifest(manifest: dict, keyring: list[TrustedKey], allowed_trust) -> TrustedKey:

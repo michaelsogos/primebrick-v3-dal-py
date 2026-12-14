@@ -13,6 +13,7 @@ autocommit=True gives the engine raw transaction control (manual
 BEGIN/COMMIT), matching node-pg simple-query semantics; server error text
 is extracted from diag.message_primary — never the decorated str(exc).
 """
+# standards-exempt-file: raw-query — the migration engine IS the sanctioned SQL execution infrastructure this rule exists to protect; consumers never reach here
 
 import hashlib
 import os

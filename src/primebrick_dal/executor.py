@@ -16,6 +16,7 @@ semantics documented in `registry/divergence/`. Design invariants:
 - the returned projection drops the surrogate `id` and follows declaration
   order — key order is contract.
 """
+# standards-exempt-file: raw-query — this module IS the executor door: the single sanctioned seam through which all generated SQL reaches the driver
 
 from __future__ import annotations
 

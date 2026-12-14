@@ -135,4 +135,4 @@ def configure_connection_session(
         escaped = application_name.replace("'", "''")
         statements.append(f"SET application_name TO '{escaped}'")
     if statements:
-        conn.execute("; ".join(statements))
+        conn.execute("; ".join(statements))  # standards-exempt: raw-query — driver-layer seam: this module IS the connection wrapper the rule protects consumers from bypassing
