@@ -52,7 +52,11 @@ through a recording client, never a live database.
 - **Depends on `primebrick-core-py` for wire concerns** — ext-json codec and
   crypto primitives live there; this package never re-implements them.
 - **LF byte enforcement** — `.gitattributes` forces `eol=lf`.
-- **`requires-python >= "3.11"`** — the ratified interpreter floor.
+- **`requires-python >= "3.13"`** — the ratified interpreter floor (W21
+  dev-container doctrine, arch-polyglot-python-microservices.md §13.53):
+  products pin exact as a physical fact of the container image; libraries
+  carry the floor so external bricks on newer interpreters are never
+  blocked.
 
 **Documentation language:** all `*.md` files use **English**.
 
@@ -86,7 +90,7 @@ the governed tool.
 
 All dependency versions in `pyproject.toml` MUST be exact pins (`pkg==1.2.3`).
 NO ranges (`>=`, `~=`, unpinned). The sole exception is the interpreter floor
-`requires-python = ">=3.11"` itself.
+`requires-python = ">=3.13"` itself.
 
 See `docs/ai/package-versioning.md` for the full rule and upgrade procedure.
 
