@@ -54,7 +54,7 @@ for marker, why in [
     ("Documentation is the contract", "doc-as-contract doctrine"),
     ("commit", "commit cadence section"),
     ("requires-python", "python version floor declared"),
-    ("3.11", "minimum python version"),
+    ("3.13", "minimum python version"),
     ("FIXED", "fixed-versioning doctrine"),
     ("snake_case", "data model convention"),
     ("fabric-spec", "conformance contract reference"),
