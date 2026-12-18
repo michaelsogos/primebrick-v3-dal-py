@@ -49,6 +49,7 @@ class Column:
     length: Optional[int] = None    # varchar/char length — feeds max_length + inferred pg_type
     default_sql: Optional[str] = None  # physical DEFAULT expression (raw, e.g. "clock_timestamp()")
     identity: bool = False          # usePostgresIdentity — server-managed key generation
+    ref_entity: Optional[str] = None  # @Ref("user_profile") — static target; audit actors serve the lazy form
 
     @property
     def inferred_pg_type(self) -> str:
@@ -90,6 +91,11 @@ class Column:
             return "'system'"
         if self.audit_type == AUDIT_VERSION:
             return "1"
+        if self.inferred_pg_type == "uuid" and (self.key or self.unique):
+            # uuid key/unique columns always default to uuidv7() — the canonical
+            # generated identity (PG18 native, time-ordered). Volatile — serves
+            # db_default without a wire `default` prefill.
+            return "uuidv7()"
         return None
 
 

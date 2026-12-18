@@ -177,6 +177,12 @@ def with_column_constraints(meta, entity):
             out["options_source"] = "audit.actors"
         if phys.is_audited:
             out["audited"] = True
+        if phys.ref_entity is not None:
+            out["type"] = "ref"
+            if is_audit_actor(phys):
+                out["ref"] = {"entity_field": f'{col["key"]}_ref_entity', "key_field": f'{col["key"]}_ref_key'}
+            else:
+                out["ref"] = {"entity": phys.ref_entity}
         return out
 
     def with_audit_order(col):
@@ -287,7 +293,7 @@ def with_column_constraints(meta, entity):
         is_audit = bool(phys.audit) or bool(phys.deletable)
         audited_field = is_audit
         is_uid = key == uid
-        col_type = _column_type_for_pg(phys.inferred_pg_type)
+        col_type = "ref" if phys.ref_entity is not None else _column_type_for_pg(phys.inferred_pg_type)
         if is_audit or is_uid or key in COMMON_SYSTEM_FIELD_KEYS:
             label_key = f"system.common.fields.{key}"
         else:
@@ -313,6 +319,8 @@ def with_column_constraints(meta, entity):
             "sortable": None if _default_query_flag("sortable", key, col_type) else False,
             "options_source": "audit.actors" if phys.is_audit_actor else None,
         }
+        if phys.ref_entity is not None:
+            derived["ref"] = {"entity": phys.ref_entity}
         columns.append(inject_derived(derived))
 
     # ── unique groups — bare @Unique solo groups only (the measured family
