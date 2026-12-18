@@ -99,6 +99,38 @@ class WriteEntityMeta:
         return [c for c in self.columns if c.unique and c.name in self.domain_order]
 
 
+def write_meta_from_decl(decl):
+    """Derive the write-path meta from an EntityDecl — the single-declaration
+    convergence (W2.2): the brick declares the entity ONCE in the decl
+    vocabulary and both planes derive. The TS reference reaches the same
+    fact pattern through the decorator chain — one class feeding every
+    consumer; python states the derivation explicitly.
+
+    Role mapping — the audit/deletable discriminant strings ARE the write
+    roles by construction (created_at/created_by/updated_at/updated_by/
+    version/deleted_at/deleted_by); the surrogate key takes `id` unless it
+    IS the uuid column (uuid-keyed entities match writes on uuid)."""
+    columns = []
+    for c in decl.columns:
+        role = None
+        if c.name == "uuid":
+            role = "uuid"
+        elif c.key:
+            role = "id"
+        elif c.audit_type:
+            role = c.audit_type
+        elif c.deletable_type:
+            role = c.deletable_type
+        columns.append(WriteColumn(c.name, c.pg_type, role=role, unique=c.unique, key=c.key))
+    return WriteEntityMeta(
+        decl.entity_class,
+        decl.table,
+        decl.schema,
+        columns,
+        [c.name for c in decl.domain_columns],
+    )
+
+
 # ─── JS-semantics helpers ───────────────────────────────────────────────────
 
 def js_iso(dt: datetime) -> str:

@@ -28,6 +28,15 @@ from .entity import (
     DELETABLE_DELETED_BY,
 )
 from .errors import PageOutOfRangeError, PageSizeExceededError, ValidationError
+from .executor import (
+    execute_add,
+    execute_delete,
+    execute_find,
+    execute_find_by_uuid,
+    execute_restore,
+    execute_update,
+    write_meta_from_decl,
+)
 from .query_plane import (
     TEXTLIKE_PG_TYPES,
     build_select,
@@ -130,6 +139,10 @@ class EntityService:
         self.entity = entity
         self.meta = meta or {}
         self.actor = actor
+        # single-declaration convergence — the write plane derives its meta
+        # from the SAME EntityDecl the list plane consumes (W2.2); the brick
+        # never restates the column inventory in a second vocabulary.
+        self._write_meta = write_meta_from_decl(entity)
 
         cols = {c.name: c for c in entity.columns}
         self._cols = cols
@@ -515,6 +528,64 @@ class EntityService:
             "page_size": page_size,
             "total": total,
         }
+
+    # ── the write plane — W2.2 growth over the conformance-measured executor ─
+    # Thin wiring, never reimplementation: every statement shape, guard chain
+    # and audit stamp lives in the executor (write-path surface, byte-exact).
+    # What this layer adds is the composition contract the reference
+    # entity-service carries: actor resolution per call, uuid/version plumbing
+    # into the payload envelope, DTO shaping on the way out. Out-of-scope
+    # planes (ownership guards, hooks, events fanout, audit-trail writes,
+    # bulk/duplicate) stay unported — they grow per wave exactly like the
+    # reference did, never ahead of a measured contract.
+
+    def _resolve_actor(self, actor):
+        return actor or self.actor()
+
+    @staticmethod
+    def _dto_row(row):
+        if row is None:
+            return None
+        return {k: _to_dto_value(v) for k, v in row.items()}
+
+    def get(self, uuid, *, throw_if_not_found=True):
+        row = execute_find_by_uuid(self.conn, self._write_meta, uuid, throw_if_not_found=throw_if_not_found)
+        return self._dto_row(row)
+
+    def check_exists(self, conditions):
+        """Unique-probe truth: any row matching the translated conditions.
+        conditions arrive as list-filter dicts (`[{field, op, value}]`) — the
+        same vocabulary the write executor's find already consumes."""
+        row = execute_find(self.conn, self._write_meta, filters=list(conditions or []), throw_if_not_found=False)
+        return row is not None
+
+    def create(self, body, *, actor=None):
+        row = execute_add(self.conn, self._write_meta, dict(body or {}), self._resolve_actor(actor))
+        return self._dto_row(row)
+
+    def update(self, uuid, body, *, actor=None):
+        payload = dict(body or {})
+        payload["uuid"] = uuid
+        row = execute_update(self.conn, self._write_meta, payload, self._resolve_actor(actor))
+        return self._dto_row(row)
+
+    def delete(self, uuid, version, reasons=None, *, actor=None):
+        payload = {"uuid": uuid, "version": version, "reasons": reasons}
+        row = execute_delete(self.conn, self._write_meta, payload, self._resolve_actor(actor))
+        return self._dto_row(row)
+
+    def restore(self, uuid, version, reasons=None, *, actor=None):
+        payload = {"uuid": uuid, "version": version, "reasons": reasons}
+        row = execute_restore(self.conn, self._write_meta, payload, self._resolve_actor(actor))
+        return self._dto_row(row)
+
+    def audit(self, uuid, page, limit):
+        """Audit-trail read — honest-empty for the canonical entity family:
+        `test_item` carries audit COLUMNS without a trail table (mirror of
+        the reference boilerplate), so the truthful answer is the empty page.
+        The trail-read plane grows with the first trail-table entity, never
+        ahead of it."""
+        return {"rows": [], "page": page, "page_size": limit, "total": 0}
 
 
 # audit actor column → join alias (auditable-joins.ts actorJoin emission order)
