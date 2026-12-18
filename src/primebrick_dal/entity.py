@@ -9,24 +9,88 @@ EntityBase + Auditable + Deletable, frozen in the golden transcripts.
 
 Reference declaration mirrored: primebrick-us-v3 boilerplate TestItemEntity —
 the conformance entity of the sql-generation surface.
+
+W1.3 growth — the declaration vocabulary now carries the RESOLVED physical
+facts the TS decorator chain derives (python has no reflect-metadata):
+audit-type discrimination, length, default_sql, identity generation. The
+facts are what the reference inference chain (entity-decorators.ts
+`inferPgTypeFromEntityColumn` + semantic defaultSql pins) produces — the
+python declaration states them explicitly, never re-derives them.
 """
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Optional
+
+# audit-type vocabulary — mirrors AuditableFieldType / DeletableFieldType
+AUDIT_CREATED_AT = "created_at"
+AUDIT_CREATED_BY = "created_by"
+AUDIT_UPDATED_AT = "updated_at"
+AUDIT_UPDATED_BY = "updated_by"
+AUDIT_VERSION = "version"
+DELETABLE_DELETED_AT = "deleted_at"
+DELETABLE_DELETED_BY = "deleted_by"
 
 
 @dataclass(frozen=True)
 class Column:
     name: str
-    pg_type: str = "text"
+    pg_type: str = "text"           # resolved base type (varchar/int4/timestamptz…)
     key: bool = False
     unique: bool = False
     nullable: bool = True
     # audit/deletable columns are infrastructure, stamped by the write path —
-    # never part of domain input
-    audit: bool = False
+    # never part of domain input. `audit` carries the discriminated type
+    # (created_at/created_by/updated_at/updated_by/version); `deletable` the
+    # deletion stamps. W1.3: string discrimination replaces the legacy bool.
+    audit: object = False           # str type discriminant, or legacy False
+    deletable: object = False       # str type discriminant, or legacy False
+    length: Optional[int] = None    # varchar/char length — feeds max_length + inferred pg_type
+    default_sql: Optional[str] = None  # physical DEFAULT expression (raw, e.g. "clock_timestamp()")
+    identity: bool = False          # usePostgresIdentity — server-managed key generation
+
+    @property
+    def inferred_pg_type(self) -> str:
+        """The resolved storage type exactly as the TS inference chain renders
+        it — `varchar(120)` when a length is pinned, the base type otherwise."""
+        if self.length is not None and self.pg_type in ("varchar", "char", "character varying", "character"):
+            return f"{self.pg_type}({self.length})"
+        return self.pg_type
+
+    @property
+    def audit_type(self) -> Optional[str]:
+        return self.audit if isinstance(self.audit, str) else None
+
+    @property
+    def deletable_type(self) -> Optional[str]:
+        return self.deletable if isinstance(self.deletable, str) else None
+
+    @property
+    def is_audited(self) -> bool:
+        """The `audited` section fact — audit/deletable stamps all carry it."""
+        return bool(self.audit) or bool(self.deletable)
+
+    @property
+    def is_audit_actor(self) -> bool:
+        """Audit ACTOR columns (`*_by`) — the governed audit.actors vocabulary
+        and the lazy-ref contract apply to these alone."""
+        return self.audit_type in (AUDIT_CREATED_BY, AUDIT_UPDATED_BY) or self.deletable_type == DELETABLE_DELETED_BY
+
+    @property
+    def effective_default_sql(self) -> Optional[str]:
+        """Semantic defaultSql pins the TS decorators inject (entity-decorators.ts
+        semantic-default block): explicit default_sql wins; otherwise created/updated
+        _at → clock_timestamp(), created/updated _by → 'system', version → 1."""
+        if self.default_sql is not None:
+            return self.default_sql
+        if self.audit_type in (AUDIT_CREATED_AT, AUDIT_UPDATED_AT):
+            return "clock_timestamp()"
+        if self.audit_type in (AUDIT_CREATED_BY, AUDIT_UPDATED_BY):
+            return "'system'"
+        if self.audit_type == AUDIT_VERSION:
+            return "1"
+        return None
 
 
 @dataclass(frozen=True)
@@ -77,20 +141,20 @@ TEST_ITEM = EntityDecl(
     table="test_items",
     schema="boilerplate",
     columns=(
-        Column("created_at", "timestamptz", audit=True, nullable=False),
-        Column("created_by", "text", audit=True, nullable=False),
-        Column("updated_at", "timestamptz", audit=True, nullable=False),
-        Column("updated_by", "text", audit=True, nullable=False),
-        Column("version", "bigint", audit=True, nullable=False),
-        Column("deleted_at", "timestamptz", audit=True),
-        Column("deleted_by", "text", audit=True),
+        Column("created_at", "timestamptz", audit=AUDIT_CREATED_AT, nullable=False),
+        Column("created_by", "text", audit=AUDIT_CREATED_BY, nullable=False),
+        Column("updated_at", "timestamptz", audit=AUDIT_UPDATED_AT, nullable=False),
+        Column("updated_by", "text", audit=AUDIT_UPDATED_BY, nullable=False),
+        Column("version", "int4", audit=AUDIT_VERSION, nullable=False),
+        Column("deleted_at", "timestamptz", deletable=DELETABLE_DELETED_AT),
+        Column("deleted_by", "text", deletable=DELETABLE_DELETED_BY),
         Column("uuid", "uuid", key=True, nullable=False),
-        Column("name", "text", unique=True, nullable=False),
+        Column("name", "varchar", length=120, unique=True, nullable=False),
         Column("note", "text"),
         Column("enabled", "boolean", nullable=False),
     ),
     domain_columns=(
-        Column("name", "text", unique=True, nullable=False),
+        Column("name", "varchar", length=120, unique=True, nullable=False),
         Column("note", "text"),
         Column("enabled", "boolean", nullable=False),
     ),
