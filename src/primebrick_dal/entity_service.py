@@ -66,7 +66,7 @@ def _ext_json(value) -> str:
 
 
 def build_ilike_needle(raw_text: str):
-    """entity-service.ts buildIlikeNeedle — byte-faithful port:
+    r"""entity-service.ts buildIlikeNeedle — byte-faithful port:
     `%`→`#%`, `_`→`#_`, `#`→`##` (escape-char literals); `\*`/`\?` become the
     SQL wildcards `%`/`_` (the escape hatch — measured: unescaped `*`/`?` are
     LITERALS, search/wildcard-star rows=0); a lone `\` stays literal.
