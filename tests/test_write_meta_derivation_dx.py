@@ -86,6 +86,18 @@ class TestWriteMetaDerivation(unittest.TestCase):
         meta = write_meta_from_decl(boilerplate_like_decl())
         self.assertEqual(meta.domain_order, ["name", "note", "enabled"])
 
+    def test_audit_trail_defaults_false_and_propagates(self):
+        # entities are audit-columned WITHOUT a trail by default (the
+        # boilerplate test_item shape) — the opt-in mirror of @AuditTrail().
+        meta = write_meta_from_decl(boilerplate_like_decl())
+        self.assertFalse(meta.audit_trail)
+        decl = boilerplate_like_decl()
+        with_trail = type(decl)(
+            entity_class=decl.entity_class, table=decl.table, schema=decl.schema,
+            columns=decl.columns, domain_columns=decl.domain_columns, audit_trail=True,
+        )
+        self.assertTrue(write_meta_from_decl(with_trail).audit_trail)
+
     def test_uuid_named_key_column_takes_uuid_role(self):
         # uuid-keyed entities match writes on uuid — the uuid role wins over id.
         decl = EntityDecl(

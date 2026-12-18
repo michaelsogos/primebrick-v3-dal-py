@@ -110,6 +110,12 @@ class EntityDecl:
     schema: str                # e.g. "boilerplate"
     columns: tuple             # canonical order — RETURNING/SELECT projection
     domain_columns: tuple      # declaration order — insert/update writable
+    # `@AuditTrail()` mirror — the entity HAS a `<table>_audit` trail table.
+    # Entities may be audit-COLUMNED without a trail (the boilerplate
+    # test_item exactly): the write executor gates trail writes on this fact
+    # (W2.2 — discovered live: unconditioned trail writes crashed the pilot
+    # create on a relation that truthfully does not exist).
+    audit_trail: bool = False
 
     @property
     def key_column(self) -> Column:
