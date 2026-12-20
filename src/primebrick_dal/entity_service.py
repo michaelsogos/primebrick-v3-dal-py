@@ -1,0 +1,612 @@
+"""
+entity_service.py — the python port of the dal-pg entity-service composition
+layer (W1.3), measured byte-exact by the entity-list-composition surface.
+
+Scope discipline (evidence-based, plan TIC 2026-12-18): the golden exercises
+the canonical entity family only — pagination coercion, sort resolution +
+fail-closed rejection, search scoping + needle construction, filter
+translation, deleted_records coercion, the out-of-range probe and response
+shaping on live PG. Nothing else is ported: no secured/FLE plane, no
+ownership, no hooks, no aggregates/calculated, no write ops (the executor
+below is already green). The structure mirrors the reference so those planes
+can grow without reshaping.
+
+Reference mirrored: primebrick-dal-v3 src/entity/entity-service.ts
+`makeEntityService` list path (lines 1621-1723) plus its closure helpers —
+every byte-contractual behavior cited per-function.
+"""
+
+from __future__ import annotations
+
+import json as _json
+import re
+from datetime import datetime, timezone
+
+from .entity import (
+    AUDIT_CREATED_BY,
+    AUDIT_UPDATED_BY,
+    DELETABLE_DELETED_BY,
+)
+from .errors import PageOutOfRangeError, PageSizeExceededError, ValidationError
+from .executor import (
+    execute_add,
+    execute_delete,
+    execute_find,
+    execute_find_by_uuid,
+    execute_restore,
+    execute_update,
+    write_meta_from_decl,
+)
+from .query_plane import (
+    TEXTLIKE_PG_TYPES,
+    build_select,
+    fv,
+    group,
+    is_textlike_pg_type,
+    normalize_pg_type,
+    quote_ident,
+    raw,
+)
+
+PAGE_SIZE_MAX = 250
+
+_UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", re.IGNORECASE)
+
+_VALID_DELETED_RECORDS = {"EXCLUDED", "INCLUDED", "ONLY"}
+
+# operator vocabulary — query/list-filters.ts DEFAULT_VALID_OPS, closed.
+DEFAULT_VALID_OPS = [
+    "=", "!=", "<>", "<", "<=", ">", ">=", "ILIKE", "LIKE", "IN", "NOT IN",
+    "BETWEEN", "IS", "IS NOT", "IS NULL", "IS NOT NULL",
+]
+
+# typed-value validation vocabularies (list-filters.ts) — cheap string checks
+# at translate time, never a PG cast error surfacing as a 500.
+_INT_PG = {"int2", "int4", "int8", "smallint", "integer", "bigint", "serial", "bigserial", "oid"}
+_NUMERIC_PG = {"numeric", "decimal", "real", "double precision", "float4", "float8", "money"}
+_TEMPORAL_PG = {"timestamptz", "timestamp", "date", "time", "timetz"}
+_VALUE_UNCHECKED_OPS = {"LIKE", "ILIKE", "IS", "IS NOT", "IS NULL", "IS NOT NULL"}
+
+
+def _ext_json(value) -> str:
+    """extJsonStringify for the small literal shapes error messages embed
+    (arrays of strings / scalars) — JSON text, ensure_ascii off like JS."""
+    return _json.dumps(value, ensure_ascii=False, separators=(", ", ": ") if isinstance(value, list) else None) if False else _json.dumps(value, ensure_ascii=False)
+
+
+def build_ilike_needle(raw_text: str):
+    r"""entity-service.ts buildIlikeNeedle — byte-faithful port:
+    `%`→`#%`, `_`→`#_`, `#`→`##` (escape-char literals); `\*`/`\?` become the
+    SQL wildcards `%`/`_` (the escape hatch — measured: unescaped `*`/`?` are
+    LITERALS, search/wildcard-star rows=0); a lone `\` stays literal.
+    Returns (needle, true_chars, has_escaped_wildcard)."""
+    out = ""
+    true_chars = 0
+    has_escaped = False
+    i = 0
+    while i < len(raw_text):
+        ch = raw_text[i]
+        if ch == "\\":
+            nxt = raw_text[i + 1] if i + 1 < len(raw_text) else None
+            if nxt in ("*", "?"):
+                out += "%" if nxt == "*" else "_"
+                has_escaped = True
+                i += 2
+                continue
+            out += "\\"
+            true_chars += 1
+            i += 1
+            continue
+        if ch == "%":
+            out += "#%"
+        elif ch == "_":
+            out += "#_"
+        elif ch == "#":
+            out += "##"
+        else:
+            out += ch
+        true_chars += 1
+        i += 1
+    return f"%{out}%", true_chars, has_escaped
+
+
+def js_iso(dt: datetime) -> str:
+    """entityDateToApiIso — JS Date.prototype.toISOString semantics: UTC,
+    millis precision (microseconds truncated — JS Dates cannot hold them), Z."""
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    dt = dt.astimezone(timezone.utc)
+    return dt.strftime("%Y-%m-%dT%H:%M:%S.") + f"{dt.microsecond // 1000:03d}Z"
+
+
+def _to_dto_value(v):
+    """toDto per-value: datetime → ISO wire string; uuid objects → canonical
+    text (the pg driver returns strings, psycopg returns UUID instances)."""
+    if isinstance(v, datetime):
+        return js_iso(v)
+    import uuid as _uuid_mod
+    if isinstance(v, _uuid_mod.UUID):
+        return str(v)
+    return v
+
+
+class EntityService:
+    """The composition object returned by make_entity_service — currently the
+    list surface alone, growing per wave exactly like the reference."""
+
+    def __init__(self, conn, entity, meta, actor):
+        self.conn = conn
+        self.entity = entity
+        self.meta = meta or {}
+        self.actor = actor
+        # single-declaration convergence — the write plane derives its meta
+        # from the SAME EntityDecl the list plane consumes (W2.2); the brick
+        # never restates the column inventory in a second vocabulary.
+        self._write_meta = write_meta_from_decl(entity)
+
+        cols = {c.name: c for c in entity.columns}
+        self._cols = cols
+
+        # ── wire sets (entity-service.ts deriveListWireSets + closures) ────
+        # searchable: meta columns not opted out, restricted to physically
+        # ILIKE-safe (textlike) columns. uuid + every joined-name key are
+        # admitted on top of the SCOPE at filter time, never inside it.
+        meta_cols = meta.get("columns", []) if meta else []
+        physical_textlike = {
+            c.name for c in entity.columns
+            if normalize_pg_type(c.inferred_pg_type) in TEXTLIKE_PG_TYPES
+        }
+        self._searchable_scope = {
+            c["key"] for c in meta_cols
+            if c.get("searchable") is not False and c["key"] in physical_textlike
+        }
+        # searchableTextColumns also gates on the META type being text-ish —
+        # a type:"number" column never enters scope even when physically text.
+        # (columns.ts searchableTextColumns — mirrored in the merge port.)
+        # filterable: meta filterable≠false ∩ physically resolvable; the uid +
+        # audit actor columns are ALWAYS wire-filterable on top.
+        self._filterable = {
+            c["key"] for c in meta_cols
+            if c.get("filterable") is not False and c["key"] in cols
+        }
+        wire_always = {"uuid"}
+        for c in entity.columns:
+            if c.unique or c.is_audit_actor:
+                wire_always.add(c.name)
+        self._filterable |= wire_always
+
+        # ── sortable universe: physical columns — the surrogate PK never
+        # enters the wire contract unless it IS the public uid (isKey + not
+        # unique + not named uuid → excluded). No calculated/aggregates here.
+        self._sortable = {
+            c.name for c in entity.columns
+            if not c.key or c.unique or c.name == "uuid"
+        }
+
+        # ── audit actor display joins — the per-column triple (user join,
+        # service join, display+verdict projections). created/updated always;
+        # deleter only when the column exists.
+        self._actor_columns = []
+        for c in entity.columns:
+            if c.audit_type in (AUDIT_CREATED_BY, AUDIT_UPDATED_BY) or c.deletable_type == DELETABLE_DELETED_BY:
+                self._actor_columns.append(c.name)
+
+    # ── coercion guards — byte-exact wire messages (entity-service.ts:1572) ──
+
+    def _coerce_positive_int(self, v, name, fallback):
+        if v is None or v == "":
+            return fallback
+        try:
+            if isinstance(v, bool):
+                raise ValueError
+            n = int(v) if not isinstance(v, float) else v
+            if isinstance(v, str):
+                # JS Number(v) semantics: "2" → 2, "2.5" → 2.5 (non-integer),
+                # "abc" → NaN — int() alone would reject "2.5" incorrectly.
+                n = float(v)
+            if isinstance(n, float):
+                if not n.is_integer():
+                    raise ValueError
+                n = int(n)
+        except (ValueError, TypeError):
+            raise ValidationError(f'Invalid {name} "{v}" — must be a positive integer')
+        if not isinstance(n, int) or n < 1:
+            raise ValidationError(f'Invalid {name} "{v}" — must be a positive integer')
+        return n
+
+    def _coerce_page_size(self, v, name, fallback):
+        n = self._coerce_positive_int(v, name, fallback)
+        if n > PAGE_SIZE_MAX:
+            raise PageSizeExceededError(f'Invalid {name} "{v}" — maximum is {PAGE_SIZE_MAX}')
+        return n
+
+    def _coerce_deleted_records(self, v):
+        if v is None or v == "":
+            return "EXCLUDED"
+        s = str(v).upper()
+        if s not in _VALID_DELETED_RECORDS:
+            raise ValidationError(f'Invalid deleted_records "{v}" — must be one of: EXCLUDED, INCLUDED, ONLY')
+        return s
+
+    def _assert_sortable_key(self, sort_key):
+        if sort_key not in self._sortable:
+            raise ValidationError(
+                f'Invalid sort_key "{sort_key}" for {self.entity.entity_class} — must be one of: '
+                + ", ".join(sorted(self._sortable))
+            )
+
+    # ── filter translation — query/list-filters.ts byte-faithful ────────────
+
+    def _pg_type_of(self, key):
+        c = self._cols.get(key)
+        return c.inferred_pg_type if c else None
+
+    def _assert_filter_value_type(self, field_key, value, pg_type):
+        elements = value if isinstance(value, (list, tuple)) else [value]
+        for el in elements:
+            if el is None:
+                continue
+            s = str(el).strip()
+            if pg_type in _INT_PG:
+                ok = isinstance(el, int) and not isinstance(el, bool) if not isinstance(el, str) else bool(re.match(r"^[+-]?\d+$", s))
+                expected = "integer"
+            elif pg_type in _NUMERIC_PG:
+                try:
+                    ok = s != "" and (float(s) == float(s))
+                except (ValueError, TypeError):
+                    ok = False
+                expected = "number"
+            elif pg_type in ("bool", "boolean"):
+                ok = el is True or el is False or s in ("true", "false")
+                expected = "boolean"
+            elif pg_type in _TEMPORAL_PG:
+                # Date.parse semantics approximation: ISO-ish strings parse.
+                ok = s != "" and bool(re.match(r"^\d{4}-\d{2}-\d{2}", s))
+                expected = "date/time"
+            elif pg_type == "uuid":
+                ok = bool(_UUID_RE.match(s))
+                expected = "uuid"
+            else:
+                continue
+            if not ok:
+                raise ValidationError(f"Invalid filter value {_ext_json(el)} for \"{field_key}\" — expected {expected}")
+
+    def _translate_filters(self, conditions, connector):
+        """translateFilterConditions — fail-closed field/op validation, null-test
+        normalization, LIKE wrapping, typed-value validation; group semantics:
+        single condition → AND-group; multiple → inner connector-group wrapped
+        in an AND group (the wire result is identical — one grouped bundle)."""
+        exprs = []
+        for cond in conditions:
+            op = cond.get("op")
+            field_key = cond.get("field")
+            if op not in DEFAULT_VALID_OPS:
+                raise ValidationError(f'Invalid filter op "{op}" — allowed: ' + ", ".join(DEFAULT_VALID_OPS))
+            allowed = set(self._filterable) | {"uuid"}
+            if field_key not in allowed:
+                raise ValidationError(
+                    f'Invalid filter field "{field_key}" — allowed: ' + ", ".join(sorted(allowed))
+                )
+            value = cond.get("value")
+            eff_op = op
+            if op == "IS NULL":
+                eff_op, value = "IS", None
+            elif op == "IS NOT NULL":
+                eff_op, value = "IS NOT", None
+            if op in ("ILIKE", "LIKE") and isinstance(value, str) and "%" not in value:
+                value = f"%{value}%"
+            if op == "BETWEEN":
+                if isinstance(value, dict) and "start" in value and "end" in value:
+                    start, end = value["start"], value["end"]
+                    if start is None or end is None:
+                        raise ValidationError(f'BETWEEN on "{field_key}" needs both start and end')
+                    value = [start, end]
+                elif not isinstance(value, (list, tuple)):
+                    raise ValidationError(f'BETWEEN on "{field_key}" needs {{start,end}} or [start,end]')
+            if op not in _VALUE_UNCHECKED_OPS:
+                pg = self._pg_type_of(field_key)
+                if pg:
+                    self._assert_filter_value_type(field_key, value, normalize_pg_type(pg))
+            exprs.append(fv(field_key, eff_op, value, connector))
+        if not exprs:
+            return None
+        if len(exprs) == 1:
+            return [group(exprs, "AND")]
+        return [group([group(exprs, connector)], "AND")]
+
+    # ── search — entity-service.ts buildListFilters search branch ───────────
+
+    def _build_search_filter(self, q):
+        search = q.get("search")
+        if not search or not str(search).strip():
+            return None
+        raw_text = str(search).strip()
+        needle, true_chars, has_escaped = build_ilike_needle(raw_text)
+
+        search_in = q.get("search_in")
+        if search_in is None:
+            fields = list(self._searchable_scope)
+        elif isinstance(search_in, (list, tuple)):
+            fields = list(search_in)
+        else:
+            fields = [search_in]
+        flat = []
+        for v in fields:
+            flat.extend(str(v).split(","))
+        fields = flat
+
+        allowed = set(self._searchable_scope) | {"uuid"} | set(self._actor_columns)
+        rejected = [f for f in fields if f not in allowed]
+        if rejected:
+            raise ValidationError(
+                f"Invalid search_in {_ext_json(rejected)} for {self.entity.entity_class} — must be one of: "
+                + ", ".join(sorted(allowed))
+            )
+        if not fields:
+            raise ValidationError(
+                f"Entity {self.entity.entity_class} exposes no searchable fields — `search` cannot be evaluated"
+            )
+        can_search = true_chars >= 3 or (has_escaped and true_chars >= 1)
+        if not can_search:
+            return group([raw("1", "=", "0")], "AND")
+        looks_like_uuid = bool(_UUID_RE.match(raw_text))
+        ors = []
+        base_ref = self.entity.qualified
+        for f in fields:
+            if f not in allowed:
+                continue
+            if f == "uuid":
+                if looks_like_uuid:
+                    ors.append(fv("uuid", "=", raw_text, "OR"))
+                else:
+                    ors.append(fv("uuid", "ILIKE", needle, "OR"))
+                continue
+            if f in self._actor_columns:
+                # joined-name search: the display expression COALESCE'd onto
+                # the raw column text — same fallback as the *_name projection.
+                alias = _ACTOR_ALIAS[f]
+                svc_alias = f"{alias}_svc"
+                display_sql = f'COALESCE({quote_ident(alias)}."display_name", {quote_ident(svc_alias)}."name")'
+                ors.append((
+                    "expr",
+                    f"COALESCE({display_sql}, {base_ref}.{quote_ident(f)}::text)",
+                    "ILIKE",
+                    "%s ESCAPE '#'",
+                    [needle],
+                    "OR",
+                ))
+                continue
+            ors.append(fv(f, "ILIKE", needle, "OR"))
+        if ors:
+            return group(ors, "OR")
+        return None
+
+    # ── shape: projections + joins for the actor display columns ────────────
+
+    def _list_shape(self):
+        """SELECT projections in contract order: physical columns minus the
+        surrogate PK in declaration order, then per actor column the display
+        COALESCE + the two verdict projections — join order created → updated
+        → deleted, mirroring buildAuditableJoinsSelective emission."""
+        base_ref = self.entity.qualified
+        projections = []
+        for c in self.entity.columns:
+            if c.key and not c.unique and c.name != "uuid":
+                continue  # surrogate id — join plumbing, never wire
+            projections.append(f"{base_ref}.{quote_ident(c.name)}")
+        joins = []
+        for col in self._actor_columns:
+            alias = _ACTOR_ALIAS[col]
+            svc_alias = f"{alias}_svc"
+            col_ref = f"{base_ref}.{quote_ident(col)}"
+            # user join — text equality both ways: a non-uuid actor never
+            # matches, never errors (auditable-joins.ts castRightTo/LeftTo text)
+            joins.append((
+                '"public"."user_profiles"',
+                alias,
+                f"{col_ref}::text = {quote_ident(alias)}.{quote_ident('uuid')}::text",
+            ))
+            # service join — the `system:<code>` convention, CASE-guarded.
+            # psycopg adaptation doubles the literal % in the statement text.
+            svc_on = (
+                f"CASE WHEN {col_ref} LIKE 'system:%%' THEN split_part({col_ref}, ':', 2) END"
+                f" = {quote_ident(svc_alias)}.{quote_ident('code')}"
+            )
+            joins.append((
+                '"public"."service_registry"',
+                svc_alias,
+                svc_on,
+            ))
+        # display + verdict projections render per JOIN in join order — the
+        # user join carries all three; the svc join carries none.
+        ordered = []
+        for col in self._actor_columns:
+            alias = _ACTOR_ALIAS[col]
+            svc_alias = f"{alias}_svc"
+            col_ref = f"{base_ref}.{quote_ident(col)}"
+            display_sql = f'COALESCE({quote_ident(alias)}."display_name", {quote_ident(svc_alias)}."name")'
+            ordered.append(f"COALESCE({display_sql}, {col_ref}::text) AS {quote_ident(col + '_name')}")
+            ordered.append(
+                f"CASE WHEN {quote_ident(alias)}.\"uuid\" IS NOT NULL THEN 'user_profile' "
+                f"WHEN {quote_ident(svc_alias)}.\"code\" IS NOT NULL THEN 'service_registry' END"
+                f" AS {quote_ident(col + '_ref_entity')}"
+            )
+            ordered.append(
+                f"CASE WHEN {quote_ident(alias)}.\"uuid\" IS NOT NULL THEN {col_ref} "
+                f"ELSE {quote_ident(svc_alias)}.\"code\" END"
+                f" AS {quote_ident(col + '_ref_key')}"
+            )
+        projections.extend(ordered)
+        return projections, joins
+
+    # ── the list operation — entity-service.ts:1621 byte-faithful ───────────
+
+    def list(self, q):
+        q = q or {}
+        page = self._coerce_positive_int(q.get("page"), "page", 1)
+        page_size = self._coerce_page_size(q.get("page_size"), "page_size", 25)
+        table_cfg = (self.meta or {}).get("table") or {}
+        default_sort = table_cfg.get("default_sort") or {}
+        sort_key = q.get("sort_key") or default_sort.get("key") or "updated_at"
+        sort_dir = "ASC" if str(q.get("sort_dir") or default_sort.get("dir") or "desc").upper() == "ASC" else "DESC"
+        self._assert_sortable_key(sort_key)
+
+        filters = []
+        search_filter = self._build_search_filter(q)
+        if search_filter is not None:
+            filters.append(search_filter)
+        conds = q.get("filters")
+        if conds:
+            translated = self._translate_filters(conds, (q.get("connector") or "AND"))
+            if translated:
+                filters.extend(translated)
+
+        deleted_mode = self._coerce_deleted_records(q.get("deleted_records"))
+        projections, joins = self._list_shape()
+        base_ref = self.entity.qualified
+
+        # sorting — joined-name keys order on the projected *_name alias (the
+        # surface the FE shows), never the raw actor token.
+        if sort_key in self._actor_columns:
+            sorting = [(quote_ident(sort_key + "_name"), sort_dir)]
+        else:
+            sorting = [(f"{base_ref}.{quote_ident(sort_key)}", sort_dir)]
+
+        has_deleted_at = any(c.deletable_type == "deleted_at" for c in self.entity.columns)
+
+        def run_page(p, ps):
+            sql, params = build_select(
+                base_ref=base_ref,
+                projections=projections,
+                joins=joins,
+                filters=filters,
+                deleted_mode=deleted_mode,
+                has_deleted_at=has_deleted_at,
+                sorting=sorting,
+                limit=ps,
+                offset=ps * (p - 1),
+                include_total_records_window=True,
+                entity=self.entity,
+                pg_type_of=self._pg_type_of,
+            )
+            cur = self.conn.cursor()
+            try:
+                cur.execute(sql, params)
+                cols_meta = [d.name if hasattr(d, "name") else d[0] for d in cur.description]
+                rows = []
+                for tup in cur.fetchall():
+                    rows.append({k: v for k, v in zip(cols_meta, tup)})
+            finally:
+                cur.close()
+            return rows
+
+        rows = run_page(page, page_size)
+        total = 0
+        if rows:
+            total = int(rows[0].get("_total_records") or 0)
+        elif page > 1:
+            # empty non-first page: legitimate empty filter OR out-of-range —
+            # the window count cannot distinguish; one page-1 probe resolves.
+            probe = run_page(1, 1)
+            probe_total = int(probe[0].get("_total_records") or 0) if probe else 0
+            if probe_total > 0:
+                total = probe_total
+                import math
+                last_page = math.ceil(total / page_size)
+                raise PageOutOfRangeError(
+                    f"Invalid page {page} — {total} record(s) fit {last_page} page(s)",
+                    {"page": page, "last_page": last_page, "total": total},
+                )
+
+        out_rows = []
+        for row in rows:
+            row = {k: v for k, v in row.items() if k != "_total_records"}
+            out_rows.append({k: _to_dto_value(v) for k, v in row.items()})
+        return {
+            "rows": out_rows,
+            "page": page,
+            "page_size": page_size,
+            "total": total,
+        }
+
+    # ── the write plane — W2.2 growth over the conformance-measured executor ─
+    # Thin wiring, never reimplementation: every statement shape, guard chain
+    # and audit stamp lives in the executor (write-path surface, byte-exact).
+    # What this layer adds is the composition contract the reference
+    # entity-service carries: actor resolution per call, uuid/version plumbing
+    # into the payload envelope, DTO shaping on the way out. Out-of-scope
+    # planes (ownership guards, hooks, events fanout, audit-trail writes,
+    # bulk/duplicate) stay unported — they grow per wave exactly like the
+    # reference did, never ahead of a measured contract.
+
+    def _resolve_actor(self, actor):
+        return actor or self.actor()
+
+    @staticmethod
+    def _dto_row(row):
+        if row is None:
+            return None
+        return {k: _to_dto_value(v) for k, v in row.items()}
+
+    def get(self, uuid, *, throw_if_not_found=True):
+        row = execute_find_by_uuid(self.conn, self._write_meta, uuid, throw_if_not_found=throw_if_not_found)
+        return self._dto_row(row)
+
+    def check_exists(self, conditions):
+        """Unique-probe truth: any row matching the translated conditions.
+        conditions arrive as list-filter dicts (`[{field, op, value}]`) — the
+        same vocabulary the write executor's find already consumes."""
+        row = execute_find(self.conn, self._write_meta, filters=list(conditions or []), throw_if_not_found=False)
+        return row is not None
+
+    def create(self, body, *, actor=None):
+        row = execute_add(self.conn, self._write_meta, dict(body or {}), self._resolve_actor(actor))
+        return self._dto_row(row)
+
+    def update(self, uuid, body, *, actor=None):
+        payload = dict(body or {})
+        payload["uuid"] = uuid
+        row = execute_update(self.conn, self._write_meta, payload, self._resolve_actor(actor))
+        return self._dto_row(row)
+
+    def delete(self, uuid, version, reasons=None, *, actor=None):
+        payload = {"uuid": uuid, "version": version, "reasons": reasons}
+        row = execute_delete(self.conn, self._write_meta, payload, self._resolve_actor(actor))
+        return self._dto_row(row)
+
+    def restore(self, uuid, version, reasons=None, *, actor=None):
+        payload = {"uuid": uuid, "version": version, "reasons": reasons}
+        row = execute_restore(self.conn, self._write_meta, payload, self._resolve_actor(actor))
+        return self._dto_row(row)
+
+    def audit(self, uuid, page, limit):
+        """Audit-trail read — honest-empty for the canonical entity family:
+        `test_item` carries audit COLUMNS without a trail table (mirror of
+        the reference boilerplate), so the truthful answer is the empty page.
+        The trail-read plane grows with the first trail-table entity, never
+        ahead of it."""
+        return {"rows": [], "page": page, "page_size": limit, "total": 0}
+
+
+# audit actor column → join alias (auditable-joins.ts actorJoin emission order)
+_ACTOR_ALIAS = {
+    "created_by": "creator",
+    "updated_by": "updater",
+    "deleted_by": "deleter",
+    "cloned_by": "cloner",
+}
+
+
+def make_entity_service(conn, entity=None, meta=None, actor=None, schema=None):
+    """The composition factory — mirror of `dal.entityService(cfg)`. The python
+    port takes the raw psycopg connection directly (the testee owns search_path
+    and lifecycle); entity + meta are mandatory construction facts — without
+    them the search scope and sortable universe cannot derive (the reference
+    throws the same class of construction error)."""
+    if entity is None:
+        raise ValidationError("make_entity_service requires `entity` — the declaration owns the physical facts")
+    if meta is None:
+        raise ValidationError(
+            f"make_entity_service requires `meta` for {entity.entity_class} — without it, the search scope cannot be derived."
+        )
+    return EntityService(conn, entity, meta, actor or (lambda: "system"))

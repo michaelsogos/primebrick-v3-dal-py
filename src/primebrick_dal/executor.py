@@ -71,12 +71,18 @@ class WriteEntityMeta:
     """Declaration-order column inventory with audit roles — the python
     mirror of the reference persistence meta for the write path."""
 
-    def __init__(self, entity_class, table, schema, columns, domain_order):
+    def __init__(self, entity_class, table, schema, columns, domain_order, audit_trail=True):
         self.entity_class = entity_class
         self.table = table
         self.schema = schema
         self.columns = list(columns)  # declaration order, WriteColumn
         self.domain_order = list(domain_order)  # writable field names, declaration order
+        # trail-write gate (W2.2) — mirror of the reference @AuditTrail()
+        # gating: entities may be audit-columned without a trail table.
+        # Default True preserves the direct-construction fixtures (the
+        # conformance write-path entity carries the trail); the decl
+        # derivation propagates the declared fact instead.
+        self.audit_trail = audit_trail
 
     @property
     def qualified(self):
@@ -97,6 +103,39 @@ class WriteEntityMeta:
     @property
     def unique_domain(self):
         return [c for c in self.columns if c.unique and c.name in self.domain_order]
+
+
+def write_meta_from_decl(decl):
+    """Derive the write-path meta from an EntityDecl — the single-declaration
+    convergence (W2.2): the brick declares the entity ONCE in the decl
+    vocabulary and both planes derive. The TS reference reaches the same
+    fact pattern through the decorator chain — one class feeding every
+    consumer; python states the derivation explicitly.
+
+    Role mapping — the audit/deletable discriminant strings ARE the write
+    roles by construction (created_at/created_by/updated_at/updated_by/
+    version/deleted_at/deleted_by); the surrogate key takes `id` unless it
+    IS the uuid column (uuid-keyed entities match writes on uuid)."""
+    columns = []
+    for c in decl.columns:
+        role = None
+        if c.name == "uuid":
+            role = "uuid"
+        elif c.key:
+            role = "id"
+        elif c.audit_type:
+            role = c.audit_type
+        elif c.deletable_type:
+            role = c.deletable_type
+        columns.append(WriteColumn(c.name, c.pg_type, role=role, unique=c.unique, key=c.key))
+    return WriteEntityMeta(
+        decl.entity_class,
+        decl.table,
+        decl.schema,
+        columns,
+        [c.name for c in decl.domain_columns],
+        audit_trail=getattr(decl, "audit_trail", False),
+    )
 
 
 # ─── JS-semantics helpers ───────────────────────────────────────────────────
@@ -184,7 +223,12 @@ def resolve_actor_name(conn, actor: str):
 def write_audit_row(conn, meta: WriteEntityMeta, *, entity_id, entity_uuid, action, changed_by, version, delta):
     """Mirror of makeTableAuditPort: a plain INSERT into `<table>_audit` with
     changed_at stamped server-side via clock_timestamp(). entity_id is omitted
-    entirely when None (uuid-PK entities drop the column)."""
+    entirely when None (uuid-PK entities drop the column). The write is GATED
+    on the entity carrying the trail at all (meta.audit_trail) — mirror of the
+    reference `@AuditTrail()` decorator gating: audit-columned entities without
+    a trail table write nothing (W2.2, the boilerplate test_item shape)."""
+    if not getattr(meta, "audit_trail", True):
+        return
     cols = []
     vals = []
     params = []
