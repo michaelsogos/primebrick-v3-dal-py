@@ -264,3 +264,68 @@ class TestCoverageVocabulary(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+class TestWriteMetaRuntimeDerivation(unittest.TestCase):
+    """write_meta_from_decl is the RUNTIME-plane derivation: the meta the write
+    path consumes mirrors the reference runtime chain — own columns first in
+    declaration order (keys then domain), audit infrastructure appended, then
+    deletable — NEVER the physical DDL order the decl carries. Frozen empirically
+    by the write-path golden: row keys serialize uuid → domain → audit → deletable."""
+
+    def test_runtime_order_keys_domain_audit_deletable(self):
+        @entity("write_items", schema="w")
+        class WriteItemEntity(Auditable, Deletable):
+            id: int = key(pg_type="int8")
+            uuid: UUID = column(pg_type="uuid")
+            name: str = column(length=255, nullable=False, unique=True)
+            email: str | None = column(nullable=True, unique=True)
+            description: str | None = column(nullable=True)
+
+        from primebrick_dal.executor import write_meta_from_decl
+        meta = write_meta_from_decl(WriteItemEntity.__entity_decl__)
+        self.assertEqual(
+            [c.name for c in meta.columns],
+            ["id", "uuid", "name", "email", "description",
+             "created_at", "created_by", "updated_at", "updated_by", "version",
+             "deleted_at", "deleted_by"],
+        )
+
+    def test_runtime_roles_and_version_bigint_flavor(self):
+        @entity("write_items", schema="w")
+        class WriteItemEntity(Auditable, Deletable):
+            id: int = key(pg_type="int8")
+            uuid: UUID = column(pg_type="uuid")
+            name: str = column(nullable=False)
+
+        from primebrick_dal.executor import write_meta_from_decl
+        meta = write_meta_from_decl(WriteItemEntity.__entity_decl__)
+        self.assertEqual(meta.by_name("id").role, "id")
+        self.assertEqual(meta.by_name("uuid").role, "uuid")
+        self.assertEqual(meta.by_name("created_at").role, "created_at")
+        self.assertEqual(meta.by_name("version").role, "version")
+        self.assertEqual(meta.by_name("deleted_by").role, "deleted_by")
+        # the runtime plane carries the bigint flavor on version — the golden-frozen
+        # reference truth — even though the physical DDL pin stays int4
+        self.assertEqual(meta.by_name("version").pg_type, "bigint")
+        self.assertEqual(WriteItemEntity.__entity_decl__.columns_by_name["version"].pg_type
+                         if hasattr(WriteItemEntity.__entity_decl__, "columns_by_name") else
+                         [c for c in WriteItemEntity.__entity_decl__.columns if c.name == "version"][0].pg_type,
+                         "int4")
+
+    def test_domain_order_and_unique_flags(self):
+        @entity("write_items", schema="w")
+        class WriteItemEntity(Auditable):
+            id: int = key(pg_type="int8")
+            uuid: UUID = column(pg_type="uuid")
+            name: str = column(nullable=False, unique=True)
+            email: str | None = column(nullable=True, unique=True)
+            description: str | None = column(nullable=True)
+
+        from primebrick_dal.executor import write_meta_from_decl
+        meta = write_meta_from_decl(WriteItemEntity.__entity_decl__)
+        self.assertEqual(meta.domain_order, ["name", "email", "description"])
+        self.assertTrue(meta.by_name("name").unique)
+        self.assertTrue(meta.by_name("email").unique)
+        self.assertFalse(meta.by_name("description").unique)
+        self.assertTrue(meta.by_name("id").key)
+

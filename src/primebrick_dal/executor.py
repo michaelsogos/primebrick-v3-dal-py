@@ -115,9 +115,25 @@ def write_meta_from_decl(decl):
     Role mapping — the audit/deletable discriminant strings ARE the write
     roles by construction (created_at/created_by/updated_at/updated_by/
     version/deleted_at/deleted_by); the surrogate key takes `id` unless it
-    IS the uuid column (uuid-keyed entities match writes on uuid)."""
+    IS the uuid column (uuid-keyed entities match writes on uuid).
+
+    Column ordering — RUNTIME-plane truth, frozen by the write-path golden:
+    the entity's own columns first in declaration order (keys then domain),
+    audit infrastructure appended, deletable last. This is NOT the physical
+    DDL order the decl carries (audit-first) — the reference has the same
+    two-plane split, and `shape_result` serializes rows in meta order, so
+    this ordering IS the wire contract, byte-level.
+
+    version pg_type — the runtime plane carries the bigint flavor (golden-frozen:
+    result rows tag version as a bigint descriptor) even though the physical
+    DDL pin stays int4 — the reference's own two-plane divergence, mirrored."""
+    audit_rank = {"created_at": 0, "created_by": 1, "updated_at": 2, "updated_by": 3, "version": 4}
+    deletable_rank = {"deleted_at": 0, "deleted_by": 1}
+    own = [c for c in decl.columns if not c.audit_type and not c.deletable_type]
+    audit = sorted((c for c in decl.columns if c.audit_type), key=lambda c: audit_rank.get(c.audit_type, 99))
+    deletable = sorted((c for c in decl.columns if c.deletable_type), key=lambda c: deletable_rank.get(c.deletable_type, 99))
     columns = []
-    for c in decl.columns:
+    for c in own + audit + deletable:
         role = None
         if c.name == "uuid":
             role = "uuid"
@@ -127,13 +143,18 @@ def write_meta_from_decl(decl):
             role = c.audit_type
         elif c.deletable_type:
             role = c.deletable_type
-        columns.append(WriteColumn(c.name, c.pg_type, role=role, unique=c.unique, key=c.key))
+        pg_type = "bigint" if role == "version" else c.pg_type
+        columns.append(WriteColumn(c.name, pg_type, role=role, unique=c.unique, key=c.key))
+    # domain input excludes the entity handles — id/uuid are server-managed
+    # identity, never writable domain data (reference behavior: uuid is the
+    # @Key handle, stamped at insert, never part of the writable payload)
+    handles = {c.name for c in columns if c.role in ("id", "uuid")}
     return WriteEntityMeta(
         decl.entity_class,
         decl.table,
         decl.schema,
         columns,
-        [c.name for c in decl.domain_columns],
+        [c.name for c in decl.domain_columns if c.name not in handles],
         audit_trail=getattr(decl, "audit_trail", False),
     )
 
