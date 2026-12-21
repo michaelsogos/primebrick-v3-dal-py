@@ -134,11 +134,16 @@ class EntityService:
     """The composition object returned by make_entity_service — currently the
     list surface alone, growing per wave exactly like the reference."""
 
-    def __init__(self, conn, entity, meta, actor):
+    def __init__(self, conn, entity, meta, actor, *, fle_custody=None):
         self.conn = conn
         self.entity = entity
         self.meta = meta or {}
         self.actor = actor
+        # FLE custody port (W-FLE.3) — injected at bootstrap exactly like the
+        # reference Repository: the service is a leaf and never imports the
+        # custody implementation; entities without secured columns never
+        # consult it (zero-cost absence).
+        self._fle_custody = fle_custody
         # single-declaration convergence — the write plane derives its meta
         # from the SAME EntityDecl the list plane consumes (W2.2); the brick
         # never restates the column inventory in a second vocabulary.
@@ -553,13 +558,13 @@ class EntityService:
         return row is not None
 
     def create(self, body, *, actor=None):
-        row = execute_add(self.conn, self._write_meta, dict(body or {}), self._resolve_actor(actor))
+        row = execute_add(self.conn, self._write_meta, dict(body or {}), self._resolve_actor(actor), fle_custody=self._fle_custody)
         return self._dto_row(row)
 
     def update(self, uuid, body, *, actor=None):
         payload = dict(body or {})
         payload["uuid"] = uuid
-        row = execute_update(self.conn, self._write_meta, payload, self._resolve_actor(actor))
+        row = execute_update(self.conn, self._write_meta, payload, self._resolve_actor(actor), fle_custody=self._fle_custody)
         return self._dto_row(row)
 
     def delete(self, uuid, version, reasons=None, *, actor=None):

@@ -26,6 +26,16 @@ from decimal import Decimal
 
 from psycopg.types.json import Jsonb
 
+from primebrick_dal.field_write_path import (
+    FleCustodyNotConfiguredError,
+    FleSubjectRequiredError,
+    partition_secured_keys,
+    read_ext_row,
+    seal_secured_values,
+    write_ext_row,
+)
+from primebrick_dal.types_uuid import new_uuid_v7
+
 MAX_SAFE_INTEGER = 2**53 - 1
 
 
@@ -59,12 +69,16 @@ class MultipleRowsErrorDal(Exception):
 # ─── entity meta model (executor-facing, declaration-order preserving) ─────
 
 class WriteColumn:
-    def __init__(self, name, pg_type="text", role=None, unique=False, key=False):
+    def __init__(self, name, pg_type="text", role=None, unique=False, key=False, field_secured=False):
         self.name = name
         self.pg_type = pg_type
         self.role = role  # None|"id"|"uuid"|"created_at"|"created_by"|"updated_at"|"updated_by"|"version"|"deleted_at"|"deleted_by"
         self.unique = unique
         self.key = key
+        # FLE born-secured (W-FLE.3) — mirror of the reference @FieldSecured:
+        # the column physically lives in the <table>_pii extension, never in
+        # the base row; the write funnel partitions it out before any SQL.
+        self.field_secured = field_secured
 
 
 class WriteEntityMeta:
@@ -147,7 +161,7 @@ def write_meta_from_decl(decl):
         # exactly like canonicalPgType in the reference; the runtime-plane
         # bigint FLAVOR is the int8 canonical, never the alias spelling
         pg_type = "int8" if role == "version" else c.pg_type
-        columns.append(WriteColumn(c.name, pg_type, role=role, unique=c.unique, key=c.key))
+        columns.append(WriteColumn(c.name, pg_type, role=role, unique=c.unique, key=c.key, field_secured=getattr(c, 'field_secured', False)))
     # domain input excludes the entity handles — id/uuid are server-managed
     # identity, never writable domain data (reference behavior: uuid is the
     # @Key handle, stamped at insert, never part of the writable payload)
@@ -303,14 +317,56 @@ def _row_to_dict(cur, row) -> dict:
     return {desc[0]: row[i] for i, desc in enumerate(cur.description)}
 
 
+def _nullcontext():
+    """Zero-cost no-op context — the non-secured write path keeps its legacy
+    shape exactly; only secured writes pay the transaction envelope."""
+    import contextlib
+    return contextlib.nullcontext()
+
+
+def _fle_execute_channel(conn):
+    """The tx-scoped query channel shared by the custody port and the ext
+    write — driver-native psycopg vocabulary: `%s` placeholders, params as a
+    list, rows returned as a list of tuples. The python mirror of the
+    reference `(sql, params) => rows` pg channel (where `$n` is pg-native);
+    the shipped MeshDekCustody (sdk-py) already speaks `%s` — one channel,
+    zero translation seams."""
+    def execute(sql, params):
+        cur = conn.execute(sql, params)
+        return cur.fetchall() if cur.description else []
+    return execute
+
+
 # ─── the write operations ───────────────────────────────────────────────────
 
-def execute_add(conn, meta: WriteEntityMeta, payload: dict, actor: str) -> dict:
+def execute_add(conn, meta: WriteEntityMeta, payload: dict, actor: str, *, fle_custody=None) -> dict:
     keys = [k for k in payload.keys()]
     keys = [k for k in keys if meta.by_name(k) is None or meta.by_name(k).role != "id"]
 
     if len(keys) == 0:
         raise ValidationErrorDal("add: no columns to insert (all undefined?)")
+
+    # FLE split (piece 4.1 ratified, W-FLE.3): secured columns NEVER enter the
+    # base INSERT — the base row physically cannot carry them. The subject
+    # must be known before sealing: uuid v7 is total applicative identity, so
+    # an omitted uuid is generated app-side here and rides the base insert.
+    payload = dict(payload)
+    keys, secured_names = partition_secured_keys(meta, keys)
+    fle_subject = None
+    if secured_names:
+        if fle_custody is None:
+            raise FleCustodyNotConfiguredError(
+                f'add on secured fields of "{meta.schema}"."{meta.table}" without an injected custody port — '
+                "sealing is impossible, so the write is impossible (fail-closed by construction)"
+            )
+        if meta.col("uuid") is None:
+            raise FleSubjectRequiredError(
+                f"add: {meta.entity_class} declares secured fields but has no uuid column — the key subject cannot exist"
+            )
+        if payload.get("uuid") is None:
+            payload["uuid"] = new_uuid_v7()
+            keys = ["uuid"] + [k for k in keys if k != "uuid"]
+        fle_subject = str(payload["uuid"])
 
     cols_sql = []
     vals = []
@@ -339,7 +395,10 @@ def execute_add(conn, meta: WriteEntityMeta, payload: dict, actor: str) -> dict:
             vals.append(actor)
             params.append(f"${len(vals)}")
 
-    returning_cols = [c.name for c in meta.columns]
+    # secured columns never ride the base table — not in INSERT/UPDATE,
+    # not in RETURNING: the base row physically cannot carry them
+    # (enforcement by construction), the projection is base truth only.
+    returning_cols = [c.name for c in meta.columns if not getattr(c, "field_secured", False)]
     returning = ", ".join(f'"{n}"' for n in returning_cols)
 
     insert_sql = (
@@ -401,26 +460,51 @@ def execute_add(conn, meta: WriteEntityMeta, payload: dict, actor: str) -> dict:
 
     # placeholder translation: psycopg uses %s — the generator emits $n PG-native;
     # execution goes through the translation layer below.
-    cur = _execute_pg(conn, sql, vals)
-    rows = cur.fetchall()
-    if not rows:
-        # zero rows without a server raise: conflict-ignore semantics — out of v1 scope
-        raise NotFoundErrorDal(f"add: no row returned for {meta.entity_class}")
-    raw = _row_to_dict(cur, rows[0])
+    #
+    # FLE atomicity (piece 4 ratified): a secured write wraps base insert +
+    # key custody + ext upsert + audit in ONE transaction — never an orphan
+    # key of a failed write, never a row whose key never existed. Non-secured
+    # writes keep the legacy autocommit path untouched — zero regression
+    # surface for entities without secured columns.
+    tx = conn.transaction() if secured_names else _nullcontext()
+    with tx:
+        cur = _execute_pg(conn, sql, vals)
+        rows = cur.fetchall()
+        if not rows:
+            # zero rows without a server raise: conflict-ignore semantics — out of v1 scope
+            raise NotFoundErrorDal(f"add: no row returned for {meta.entity_class}")
+        raw = _row_to_dict(cur, rows[0])
 
-    entity_id = raw.get("id")
-    entity_uuid = raw.get("uuid")
-    delta = calculate_delta({}, {c.name: raw.get(c.name) for c in meta.columns})
-    write_audit_row(
-        conn, meta,
-        entity_id=entity_id,
-        entity_uuid=str(entity_uuid) if entity_uuid is not None else "",
-        action="INSERT",
-        changed_by=actor,
-        version=raw.get("version", 1),
-        delta=delta,
-    )
-    return shape_result(meta, raw)
+        # FLE ext write: seal app-side and upsert the ext row on the SAME
+        # query channel as the base insert — the tx above guarantees the
+        # key row + base row + ext row commit atomically.
+        fle_sealed = None
+        if secured_names:
+            execute = _fle_execute_channel(conn)
+            fle_sealed = seal_secured_values(
+                meta.schema, fle_subject, secured_names, payload, fle_custody, execute
+            )
+            write_ext_row(meta.schema, meta.table, fle_subject, fle_sealed, execute)
+
+        entity_id = raw.get("id")
+        entity_uuid = raw.get("uuid")
+        delta = calculate_delta({}, {c.name: raw.get(c.name) for c in meta.columns})
+        # FLE (piece 7 ratified): the audit carries the CIPHERTEXT representation
+        # of secured writes — never plaintext, never absence: the change is
+        # evidence, and crypto-shredding kills the whole history simultaneously.
+        if fle_sealed is not None:
+            for name, cipher in fle_sealed.items():
+                delta[name] = {"new": cipher}
+        write_audit_row(
+            conn, meta,
+            entity_id=entity_id,
+            entity_uuid=str(entity_uuid) if entity_uuid is not None else "",
+            action="INSERT",
+            changed_by=actor,
+            version=raw.get("version", 1),
+            delta=delta,
+        )
+        return shape_result(meta, raw)
 
 
 def _disambiguate_zero_rows(conn, meta: WriteEntityMeta, conds: dict, expected_version, version_col: str):
@@ -464,7 +548,7 @@ def _preselect(conn, meta: WriteEntityMeta, uuid_value):
     return _row_to_dict(cur, rows[0]) if rows else None
 
 
-def execute_update(conn, meta: WriteEntityMeta, payload: dict, actor: str) -> dict:
+def execute_update(conn, meta: WriteEntityMeta, payload: dict, actor: str, *, fle_custody=None) -> dict:
     expected_version = _extract_version(meta, payload)
     uuid_value = payload.get("uuid")
 
@@ -472,6 +556,24 @@ def execute_update(conn, meta: WriteEntityMeta, payload: dict, actor: str) -> di
     user_fields = [k for k in meta.domain_order if k in remaining]
     if len(user_fields) == 0:
         raise ValidationErrorDal("update: no fields to update")
+
+    # FLE split (piece 4.1 ratified, W-FLE.3): secured fields NEVER enter the
+    # base UPDATE SET clause — they ride the ext upsert instead. Updates
+    # touching secured fields must carry the uuid identity (piece 4 Q4.1:
+    # a constructive error, never a silent pre-read).
+    base_fields, secured_names = partition_secured_keys(meta, user_fields)
+    if secured_names:
+        if uuid_value is None:
+            raise FleSubjectRequiredError(
+                f"update: {meta.entity_class} secured write requires the uuid identity in the payload — "
+                "the key subject cannot exist without it"
+            )
+        if fle_custody is None:
+            raise FleCustodyNotConfiguredError(
+                f'update on secured fields of "{meta.schema}"."{meta.table}" without an injected custody port — '
+                "sealing is impossible, so the write is impossible (fail-closed by construction)"
+            )
+    user_fields = base_fields
 
     old = _preselect(conn, meta, uuid_value)
 
@@ -494,7 +596,10 @@ def execute_update(conn, meta: WriteEntityMeta, payload: dict, actor: str) -> di
         set_parts.append(f'"{k}" = ${slots[k]}')
     set_sql = ", ".join(set_parts)
 
-    returning_cols = [c.name for c in meta.columns]
+    # secured columns never ride the base table — not in INSERT/UPDATE,
+    # not in RETURNING: the base row physically cannot carry them
+    # (enforcement by construction), the projection is base truth only.
+    returning_cols = [c.name for c in meta.columns if not getattr(c, "field_secured", False)]
     returning = ", ".join(f'"{n}"' for n in returning_cols)
 
     unique_changed = [c for c in meta.unique_domain if c.name in user_fields]
@@ -568,26 +673,54 @@ def execute_update(conn, meta: WriteEntityMeta, payload: dict, actor: str) -> di
         "SELECT * FROM upd"
     )
 
-    cur = _execute_pg(conn, sql, vals)
-    rows = cur.fetchall()
-    if not rows:
-        _disambiguate_zero_rows(conn, meta, {"uuid": uuid_value}, expected_version, "version")
-    raw = _row_to_dict(cur, rows[0])
+    # FLE atomicity: same envelope as execute_add — base update + key custody
+    # + ext upsert + audit commit in ONE transaction; non-secured writes keep
+    # the legacy autocommit path untouched.
+    tx = conn.transaction() if secured_names else _nullcontext()
+    with tx:
+        cur = _execute_pg(conn, sql, vals)
+        rows = cur.fetchall()
+        if not rows:
+            _disambiguate_zero_rows(conn, meta, {"uuid": uuid_value}, expected_version, "version")
+        raw = _row_to_dict(cur, rows[0])
 
-    merged = dict(old or {})
-    merged.update({c.name: raw.get(c.name) for c in meta.columns})
-    forced = [r for r in ("updated_at", "updated_by") if meta.col(r) is not None]
-    delta = calculate_delta_with_forced(old or {}, merged, forced)
-    write_audit_row(
-        conn, meta,
-        entity_id=raw.get("id") or (old or {}).get("id"),
-        entity_uuid=str(raw.get("uuid") or ""),
-        action="UPDATE",
-        changed_by=actor,
-        version=raw.get("version", 1),
-        delta=delta,
-    )
-    return shape_result(meta, raw)
+        # FLE ext write — the update RE-SEALS WITH THE SAME KEY, never rotates
+        # (piece 2 fork C): resolution is get-or-create, so a pre-existing row
+        # first-touched here legitimately mints, and every later update reuses.
+        fle_sealed = None
+        fle_old_ciphers = None
+        if secured_names:
+            subject = str(uuid_value)
+            execute = _fle_execute_channel(conn)
+            fle_old_ciphers = read_ext_row(meta.schema, meta.table, subject, secured_names, execute)
+            fle_sealed = seal_secured_values(
+                meta.schema, subject, secured_names, remaining, fle_custody, execute
+            )
+            write_ext_row(meta.schema, meta.table, subject, fle_sealed, execute)
+
+        merged = dict(old or {})
+        merged.update({c.name: raw.get(c.name) for c in meta.columns})
+        forced = [r for r in ("updated_at", "updated_by") if meta.col(r) is not None]
+        delta = calculate_delta_with_forced(old or {}, merged, forced)
+        # FLE (piece 7 ratified): secured changes surface in the audit as
+        # ciphertext→ciphertext — the change is evidence, plaintext never.
+        if fle_sealed is not None:
+            for name, cipher in fle_sealed.items():
+                entry = {"new": cipher}
+                old_cipher = (fle_old_ciphers or {}).get(name)
+                if old_cipher is not None:
+                    entry = {"old": old_cipher, "new": cipher}
+                delta[name] = entry
+        write_audit_row(
+            conn, meta,
+            entity_id=raw.get("id") or (old or {}).get("id"),
+            entity_uuid=str(raw.get("uuid") or ""),
+            action="UPDATE",
+            changed_by=actor,
+            version=raw.get("version", 1),
+            delta=delta,
+        )
+        return shape_result(meta, raw)
 
 
 def _execute_soft_write(conn, meta: WriteEntityMeta, payload: dict, actor: str, *, restoring: bool) -> dict:
@@ -603,7 +736,10 @@ def _execute_soft_write(conn, meta: WriteEntityMeta, payload: dict, actor: str, 
         delete_set = '"deleted_at" = NULL, "deleted_by" = NULL'
     else:
         delete_set = '"deleted_at" = clock_timestamp(), "deleted_by" = $1'
-    returning_cols = [c.name for c in meta.columns]
+    # secured columns never ride the base table — not in INSERT/UPDATE,
+    # not in RETURNING: the base row physically cannot carry them
+    # (enforcement by construction), the projection is base truth only.
+    returning_cols = [c.name for c in meta.columns if not getattr(c, "field_secured", False)]
     returning = ", ".join(f'"{n}"' for n in returning_cols)
 
     sql = (
