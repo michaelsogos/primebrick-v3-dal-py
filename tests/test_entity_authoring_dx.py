@@ -306,7 +306,7 @@ class TestWriteMetaRuntimeDerivation(unittest.TestCase):
         self.assertEqual(meta.by_name("deleted_by").role, "deleted_by")
         # the runtime plane carries the bigint flavor on version — the golden-frozen
         # reference truth — even though the physical DDL pin stays int4
-        self.assertEqual(meta.by_name("version").pg_type, "bigint")
+        self.assertEqual(meta.by_name("version").pg_type, "int8")  # canonical spelling — bigint alias folds
         self.assertEqual(WriteItemEntity.__entity_decl__.columns_by_name["version"].pg_type
                          if hasattr(WriteItemEntity.__entity_decl__, "columns_by_name") else
                          [c for c in WriteItemEntity.__entity_decl__.columns if c.name == "version"][0].pg_type,
