@@ -143,7 +143,10 @@ def write_meta_from_decl(decl):
             role = c.audit_type
         elif c.deletable_type:
             role = c.deletable_type
-        pg_type = "bigint" if role == "version" else c.pg_type
+        # canonical int8 spelling — the authoring layer folds bigint→int8
+        # exactly like canonicalPgType in the reference; the runtime-plane
+        # bigint FLAVOR is the int8 canonical, never the alias spelling
+        pg_type = "int8" if role == "version" else c.pg_type
         columns.append(WriteColumn(c.name, pg_type, role=role, unique=c.unique, key=c.key))
     # domain input excludes the entity handles — id/uuid are server-managed
     # identity, never writable domain data (reference behavior: uuid is the
