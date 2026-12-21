@@ -152,6 +152,14 @@ class ColumnSpec:
         ref_entity: str | None = None,
         audit: str | None = None,
         deletable: str | None = None,
+        sequence: dict | None = None,
+        iana_of: str | None = None,
+        write_once: bool = False,
+        js_type: str | None = None,
+        calculated: str | None = None,
+        exclude: bool = False,
+        field_secured: bool = False,
+        clone: str | None = None,
     ):
         self.pg_type = pg_type
         self.length = length
@@ -166,6 +174,14 @@ class ColumnSpec:
         self.ref_entity = ref_entity
         self.audit = audit
         self.deletable = deletable
+        self.sequence = sequence
+        self.iana_of = iana_of
+        self.write_once = write_once
+        self.js_type = js_type
+        self.calculated = calculated
+        self.exclude = exclude
+        self.field_secured = field_secured
+        self.clone = clone
         self.capture_order = next(ColumnSpec._order_counter)
 
 
@@ -237,6 +253,57 @@ class Deletable(EntityBase):
     deleted_by: str | None = _deletable_column(DELETABLE_DELETED_BY, ref=True)
 
 
+def is_not_column() -> ColumnSpec:
+    """`scratch: str = is_not_column()` — the field is NOT a column, mirror of
+    TS `@IsNotColumn()`: the every-annotation-is-a-column convention is
+    overridden explicitly, never silently."""
+    return ColumnSpec(exclude=True)
+
+
+# js_type codec hints pin storage — exact mirror of JS_TYPE_PINS
+_JS_TYPE_PINS = {
+    "instant": "timestamptz",
+    "decimal": "numeric",
+    "vector": "vector",
+    "bigint": "int8",
+}
+
+
+def _validate_sequence_decl(cls_name: str, prop: str, decl: dict) -> None:
+    """Eager validation mirroring the TS @SequenceField chain."""
+    where = f"{cls_name}.{prop}"
+    if not isinstance(decl, dict) or not decl.get("pattern") or not isinstance(decl["pattern"], str):
+        raise TypeError(f"{where}: sequence requires a decl with a non-empty pattern string")
+    step = decl.get("step", 1)
+    if not isinstance(step, int) or isinstance(step, bool) or step == 0:
+        raise TypeError(f"{where}: sequence step must be a non-zero int")
+    start = decl.get("start", 1)
+    if not isinstance(start, int) or isinstance(start, bool):
+        raise TypeError(f"{where}: sequence start must be an int")
+    tz = decl.get("tz")
+    if tz is not None:
+        try:
+            from zoneinfo import ZoneInfo
+            ZoneInfo(tz)
+        except Exception:
+            raise TypeError(f"{where}: sequence tz must be an IANA zone or None — got {tz!r}")
+
+
+class Clonable(EntityBase):
+    """Adds the immutable clone-audit triple — cloned_from (self-ref to the
+    source record), cloned_at (clone instant), cloned_by (clone actor,
+    user_profile ref). Mirror of the TS `Clonable(EntityBase)` mixin."""
+    cloned_from: UUID | None = ColumnSpec(pg_type="uuid", nullable=True, clone="cloned_from")
+    cloned_at: datetime | None = ColumnSpec(pg_type="timestamptz", nullable=True, clone="cloned_at")
+    cloned_by: str | None = ColumnSpec(pg_type="text", nullable=True, clone="cloned_by", ref_entity="user_profile")
+
+
+def public_entity(table: str | None = None):
+    """`@public_entity("shared_dict")` — declares the entity on the cross-service
+    `public` schema, mirror of TS `@PublicEntity`."""
+    return entity(table, schema="public")
+
+
 # ─── the @entity derivation ─────────────────────────────────────────────────
 
 _AUDIT_GROUP_ORDER = (AUDIT_CREATED_AT, AUDIT_CREATED_BY, AUDIT_UPDATED_AT, AUDIT_UPDATED_BY, AUDIT_VERSION)
@@ -281,9 +348,11 @@ def derive_entity_decl(cls, table: str | None, schema: str | None) -> EntityDecl
     def make_column(name: str, annotation, spec: ColumnSpec | None) -> Column:
         spec = spec or ColumnSpec()
         # resolution order — exact TS chain: explicit pg_type wins, then
-        # semantic pins (carried on the spec by the mixins), then annotation
+        # semantic pins (mixins), then the jsType codec pin, then annotation
         if spec.pg_type is not None:
             pg_type = canonical_pg_type(spec.pg_type)
+        elif spec.js_type is not None and spec.js_type in _JS_TYPE_PINS:
+            pg_type = _JS_TYPE_PINS[spec.js_type]
         else:
             inferred = pg_type_from_annotation(annotation)
             if inferred is None:
@@ -325,9 +394,26 @@ def derive_entity_decl(cls, table: str | None, schema: str | None) -> EntityDecl
             default_sql=spec.default_sql,
             identity=spec.identity,
             ref_entity=spec.ref_entity,
+            sequence=spec.sequence,
+            iana_of=spec.iana_of,
+            write_once=spec.write_once,
+            js_type=spec.js_type,
+            field_secured=spec.field_secured,
+            clone=spec.clone or False,
         )
 
+    calculated: dict = {}
     for name, (annotation, spec) in fields.items():
+        if spec is not None and spec.exclude:
+            continue  # is_not_column — explicit override of the convention
+        if spec is not None and spec.calculated is not None:
+            calculated[name] = spec.calculated
+            continue  # calculated expressions are never physical columns
+        if spec is not None and spec.sequence is not None:
+            _validate_sequence_decl(cls.__name__, name, spec.sequence)
+        if spec is not None and spec.iana_of is not None:
+            if spec.iana_of == name:
+                raise TypeError(f"{cls.__name__}.{name}: iana_of cannot bind the column to itself")
         col = make_column(name, annotation, spec)
         if col.audit_type:
             columns_by_group[col.name] = col
@@ -367,16 +453,20 @@ def derive_entity_decl(cls, table: str | None, schema: str | None) -> EntityDecl
         schema=schema or "public",
         columns=all_columns,
         domain_columns=tuple(writable),
+        audit_trail=getattr(cls, "__audit_trail_pin__", False),
+        calculated=calculated,
     )
 
 
-def entity(table: str | None = None, *, schema: str | None = None):
+def entity(table: str | None = None, *, schema: str | None = None, audit_trail: bool = False):
     """`@entity("customer", schema="crm")` — the class decorator. Derives the
     canonical EntityDecl at class-definition time and pins it on the class:
     `CustomerEntity.__entity_decl__` — one class feeding every consumer,
-    exactly like the TS reference decorator chain."""
+    exactly like the TS reference decorator chain. `audit_trail=True` is the
+    opt-in `@AuditTrail()` mirror: the entity HAS a `<table>_audit` trail."""
 
     def wrap(cls):
+        cls.__audit_trail_pin__ = audit_trail
         cls.__entity_decl__ = derive_entity_decl(cls, table, schema)
         return cls
 
