@@ -364,9 +364,11 @@ class EntityService:
             if f in self._actor_columns:
                 # joined-name search: the display expression COALESCE'd onto
                 # the raw column text — same fallback as the *_name projection.
+                # The service half is the scalar subquery, never a join alias
+                # (W-PLATFIX.1 — same construction point as the projections).
                 alias = _ACTOR_ALIAS[f]
-                svc_alias = f"{alias}_svc"
-                display_sql = f'COALESCE({quote_ident(alias)}."display_name", {quote_ident(svc_alias)}."name")'
+                svc_name_sql, _m = _svc_resolution_sql(f"{base_ref}.{quote_ident(f)}")
+                display_sql = f'COALESCE({quote_ident(alias)}."display_name", {svc_name_sql})'
                 ors.append((
                     "expr",
                     f"COALESCE({display_sql}, {base_ref}.{quote_ident(f)}::text)",
@@ -397,43 +399,34 @@ class EntityService:
         joins = []
         for col in self._actor_columns:
             alias = _ACTOR_ALIAS[col]
-            svc_alias = f"{alias}_svc"
             col_ref = f"{base_ref}.{quote_ident(col)}"
             # user join — text equality both ways: a non-uuid actor never
-            # matches, never errors (auditable-joins.ts castRightTo/LeftTo text)
+            # matches, never errors (auditable-joins.ts castRightTo/LeftTo text).
+            # The service resolution is NOT a join anymore (W-PLATFIX.1) — see
+            # _svc_resolution_sql: scalar subqueries inside the projections,
+            # fanout impossible by construction.
             joins.append((
                 '"public"."user_profiles"',
                 alias,
                 f"{col_ref}::text = {quote_ident(alias)}.{quote_ident('uuid')}::text",
             ))
-            # service join — the `system:<code>` convention, CASE-guarded.
-            # psycopg adaptation doubles the literal % in the statement text.
-            svc_on = (
-                f"CASE WHEN {col_ref} LIKE 'system:%%' THEN split_part({col_ref}, ':', 2) END"
-                f" = {quote_ident(svc_alias)}.{quote_ident('code')}"
-            )
-            joins.append((
-                '"public"."service_registry"',
-                svc_alias,
-                svc_on,
-            ))
-        # display + verdict projections render per JOIN in join order — the
-        # user join carries all three; the svc join carries none.
+        # display + verdict projections per actor column — the user join
+        # carries all three, mirroring the reference emission.
         ordered = []
         for col in self._actor_columns:
             alias = _ACTOR_ALIAS[col]
-            svc_alias = f"{alias}_svc"
             col_ref = f"{base_ref}.{quote_ident(col)}"
-            display_sql = f'COALESCE({quote_ident(alias)}."display_name", {quote_ident(svc_alias)}."name")'
+            svc_name_sql, svc_match_sql = _svc_resolution_sql(col_ref)
+            display_sql = f'COALESCE({quote_ident(alias)}."display_name", {svc_name_sql})'
             ordered.append(f"COALESCE({display_sql}, {col_ref}::text) AS {quote_ident(col + '_name')}")
             ordered.append(
                 f"CASE WHEN {quote_ident(alias)}.\"uuid\" IS NOT NULL THEN 'user_profile' "
-                f"WHEN {quote_ident(svc_alias)}.\"code\" IS NOT NULL THEN 'service_registry' END"
+                f"WHEN {svc_match_sql} THEN 'service_registry' END"
                 f" AS {quote_ident(col + '_ref_entity')}"
             )
             ordered.append(
                 f"CASE WHEN {quote_ident(alias)}.\"uuid\" IS NOT NULL THEN {col_ref} "
-                f"ELSE {quote_ident(svc_alias)}.\"code\" END"
+                f"WHEN {svc_match_sql} THEN split_part({col_ref}, ':', 2) END"
                 f" AS {quote_ident(col + '_ref_key')}"
             )
         projections.extend(ordered)
@@ -595,6 +588,33 @@ _ACTOR_ALIAS = {
     "deleted_by": "deleter",
     "cloned_by": "cloner",
 }
+
+# Service resolution — correlated scalar subquery, NEVER a join (W-PLATFIX.1,
+# mirror of auditable-joins.ts): the registry legitimately carries multiple
+# rows per code (re-registration keeps the old row as offline history — the
+# platform uniqueness is (code, base_url)) and a join on a non-unique key
+# MULTIPLIES the base rows. Scalar = at most one value per row BY CONSTRUCTION.
+# Winner deterministic: online first, then most recently updated — offline
+# history keeps resolving. psycopg adaptation doubles the literal % — the
+# reference emits 'system:%', the statement text here carries 'system:%%'.
+_SVC_TABLE = '"public"."service_registry"'
+
+
+def _svc_resolution_sql(col_ref):
+    """The two SQL fragments of the service resolution for one actor column —
+    the single construction point every consumer shares (display projection,
+    verdict projections, joined-name search), mirroring svcNameSql/svcMatchSql
+    in auditable-joins.ts. col_ref is the fully qualified base-column ref."""
+    name_sql = (
+        f"(SELECT sr.\"name\" FROM {_SVC_TABLE} sr WHERE {col_ref} LIKE 'system:%%' "
+        f"AND sr.\"code\" = split_part({col_ref}, ':', 2) "
+        f"ORDER BY (sr.\"status\" = 'online') DESC, sr.\"updated_at\" DESC LIMIT 1)"
+    )
+    match_sql = (
+        f"{col_ref} LIKE 'system:%%' AND EXISTS(SELECT 1 FROM {_SVC_TABLE} sr "
+        f"WHERE sr.\"code\" = split_part({col_ref}, ':', 2))"
+    )
+    return name_sql, match_sql
 
 
 def make_entity_service(conn, entity=None, meta=None, actor=None, schema=None):
