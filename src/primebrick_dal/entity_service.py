@@ -622,7 +622,7 @@ def _svc_resolution_sql(col_ref):
     return name_sql, match_sql
 
 
-def make_entity_service(conn, entity=None, meta=None, actor=None, schema=None):
+def make_entity_service(conn, entity=None, meta=None, actor=None, schema=None, *, fle_custody=None):
     """The composition factory — mirror of `dal.entityService(cfg)`. The python
     port takes the raw psycopg connection directly (the testee owns search_path
     and lifecycle); entity + meta are mandatory construction facts — without
@@ -634,4 +634,4 @@ def make_entity_service(conn, entity=None, meta=None, actor=None, schema=None):
         raise ValidationError(
             f"make_entity_service requires `meta` for {entity.entity_class} — without it, the search scope cannot be derived."
         )
-    return EntityService(conn, entity, meta, actor or (lambda: "system"))
+    return EntityService(conn, entity, meta, actor or (lambda: "system"), fle_custody=fle_custody)
