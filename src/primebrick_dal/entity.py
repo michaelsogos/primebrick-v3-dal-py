@@ -50,6 +50,13 @@ class Column:
     default_sql: Optional[str] = None  # physical DEFAULT expression (raw, e.g. "clock_timestamp()")
     identity: bool = False          # usePostgresIdentity — server-managed key generation
     ref_entity: Optional[str] = None  # @Ref("user_profile") — static target; audit actors serve the lazy form
+    # W-DX.3 coverage facts — additive, defaulted, never breaking:
+    sequence: object = None         # @SequenceField decl dict {pattern, step, start, tz?} — allocation is the engine's frontier
+    iana_of: Optional[str] = None   # @IanaOf(partner) — the datetime column this tz column completes
+    write_once: bool = False        # @WriteOnce — insert-writable, never update-writable
+    js_type: Optional[str] = None   # @Column({jsType}) codec hint — instant/decimal/vector/bigint
+    field_secured: bool = False     # @FieldSecured — FLE sensitive data, lives in the _pii extension table
+    clone: object = False           # @CloneField discriminant — cloned_from/cloned_at/cloned_by
 
     @property
     def inferred_pg_type(self) -> str:
@@ -116,6 +123,9 @@ class EntityDecl:
     # (W2.2 — discovered live: unconditioned trail writes crashed the pilot
     # create on a relation that truthfully does not exist).
     audit_trail: bool = False
+    # @Calculated expressions — SQL-projected, NEVER physical columns:
+    # the columns inventory never carries them; they project at read time.
+    calculated: object = None       # dict {field_name: sql_expression} — None/empty means no calculated fields
 
     @property
     def key_column(self) -> Column:

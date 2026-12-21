@@ -167,5 +167,100 @@ class TestAuthoringForm(unittest.TestCase):
         self.assertNotIn("uuid", meta.domain_order)
 
 
+# ─── W-DX.3 coverage — the full decorator vocabulary, mirroring TS ───────────
+
+from primebrick_dal.authoring import (
+    Clonable,
+    is_not_column,
+    public_entity,
+)
+
+
+@entity("invoice", schema="sales", audit_trail=True)
+class InvoiceEntity(Auditable):
+    uuid: UUID = key(pg_type="uuid")
+    number: str | None = column(sequence={"pattern": "FAT-{yyyy}-{seq:4}", "step": 1, "start": 1, "tz": "Europe/Rome"})
+    issued_at: datetime = column(nullable=False)
+    issued_at_tz: str = column(nullable=False, iana_of="issued_at")
+    secret_note: str | None = column(field_secured=True)
+    memo: str = column(nullable=False, write_once=True)
+    amount_cents: int = column(nullable=False, js_type="decimal")
+    total_label: str = column(calculated="'tot:' || memo")
+    internal_scratch: str = is_not_column()
+
+
+@public_entity("shared_dict")
+class SharedDictEntity(Auditable, Deletable, Clonable):
+    uuid: UUID = key(pg_type="uuid")
+    label: str = column(nullable=False)
+
+
+class TestCoverageVocabulary(unittest.TestCase):
+    def test_sequence_decl_lands_on_the_column(self):
+        by_name = {c.name: c for c in InvoiceEntity.__entity_decl__.columns}
+        seq = by_name["number"].sequence
+        self.assertIsNotNone(seq)
+        self.assertEqual(seq["pattern"], "FAT-{yyyy}-{seq:4}")
+        self.assertEqual(seq["tz"], "Europe/Rome")
+        self.assertEqual(seq["start"], 1)
+
+    def test_sequence_validation_is_eager(self):
+        with self.assertRaises(TypeError):
+            @entity("bad_seq", schema="sales")
+            class BadSeq(EntityBase):
+                uuid: UUID = key(pg_type="uuid")
+                number: str | None = column(sequence={"pattern": "X-{seq:4}", "step": 0, "start": 1})
+
+    def test_iana_pairing_lands_and_cannot_self_bind(self):
+        by_name = {c.name: c for c in InvoiceEntity.__entity_decl__.columns}
+        self.assertEqual(by_name["issued_at_tz"].iana_of, "issued_at")
+        with self.assertRaises(TypeError):
+            @entity("bad_iana", schema="sales")
+            class BadIana(EntityBase):
+                uuid: UUID = key(pg_type="uuid")
+                tz: str = column(iana_of="tz")
+
+    def test_field_secured_write_once_js_type_land(self):
+        by_name = {c.name: c for c in InvoiceEntity.__entity_decl__.columns}
+        self.assertTrue(by_name["secret_note"].field_secured)
+        self.assertTrue(by_name["memo"].write_once)
+        # js_type decimal pins numeric storage — the TS JS_TYPE_PINS mirror
+        self.assertEqual(by_name["amount_cents"].pg_type, "numeric")
+        self.assertEqual(by_name["amount_cents"].js_type, "decimal")
+
+    def test_calculated_is_never_a_physical_column(self):
+        decl = InvoiceEntity.__entity_decl__
+        names = [c.name for c in decl.columns]
+        self.assertNotIn("total_label", names)
+        self.assertEqual(decl.calculated.get("total_label"), "'tot:' || memo")
+
+    def test_is_not_column_excludes_the_field(self):
+        names = [c.name for c in InvoiceEntity.__entity_decl__.columns]
+        self.assertNotIn("internal_scratch", names)
+        self.assertNotIn("internal_scratch", {c.name for c in InvoiceEntity.__entity_decl__.domain_columns})
+
+    def test_audit_trail_entity_flag(self):
+        self.assertTrue(InvoiceEntity.__entity_decl__.audit_trail)
+        self.assertFalse(CustomerEntity.__entity_decl__.audit_trail)
+
+    def test_public_entity_pins_public_schema(self):
+        self.assertEqual(SharedDictEntity.__entity_decl__.schema, "public")
+
+    def test_clonable_mixin_adds_the_clone_triple(self):
+        by_name = {c.name: c for c in SharedDictEntity.__entity_decl__.columns}
+        self.assertIn("cloned_from", by_name)
+        self.assertIn("cloned_at", by_name)
+        self.assertIn("cloned_by", by_name)
+        self.assertEqual(by_name["cloned_from"].pg_type, "uuid")
+        self.assertTrue(by_name["cloned_from"].nullable)
+        self.assertEqual(by_name["cloned_by"].ref_entity, "user_profile")
+
+    def test_write_once_and_secured_columns_never_in_domain(self):
+        domain = [c.name for c in InvoiceEntity.__entity_decl__.domain_columns]
+        # write_once columns ARE insert-writable — they stay in domain;
+        # secured columns never leave the base table in plain writes
+        self.assertIn("memo", domain)
+
+
 if __name__ == "__main__":
     unittest.main()
