@@ -133,7 +133,20 @@ def seal_secured_values(schema: str, subject: str, secured: list, payload: dict,
         if value is None:
             sealed[name] = None
             continue
-        if not isinstance(value, (str, int, float, bool)):
+        # Decimal belongs to the python scalar family (W-FLE.4 measured
+        # impedance): it is the driver-native numeric type — a clone flow
+        # copying a read row back would carry it, and it IS a number. It
+        # serializes as its canonical JSON number literal — exactly the
+        # extJsonStringify(number) semantics of the reference (the wire
+        # contract for secured numerics is float-precision either way).
+        from decimal import Decimal
+        if isinstance(value, Decimal) and not value.is_finite():
+            from primebrick_dal.executor import ValidationErrorDal
+            raise ValidationErrorDal(
+                f"secured column {name}: sealed values are scalars (string/number/boolean) — "
+                f"got non-finite Decimal (never a silent coercion)"
+            )
+        if not isinstance(value, (str, int, float, bool, Decimal)):
             # local import — executor imports this module for the funnel
             # wiring; a module-level edge would be circular.
             from primebrick_dal.executor import ValidationErrorDal
@@ -145,7 +158,12 @@ def seal_secured_values(schema: str, subject: str, secured: list, payload: dict,
         # Strings seal raw (v1 format unchanged); numbers/booleans seal as
         # their ext-json serialization — the read path deserializes driven
         # by the column type, never by envelope sniffing.
-        serialized = value if isinstance(value, str) else ext_json_dumps(value)
+        if isinstance(value, str):
+            serialized = value
+        elif isinstance(value, Decimal):
+            serialized = str(value)
+        else:
+            serialized = ext_json_dumps(value)
         sealed[name] = seal_field_value(dek, subject, serialized)
     return sealed
 
