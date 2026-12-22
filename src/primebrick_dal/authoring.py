@@ -159,6 +159,8 @@ class ColumnSpec:
         calculated: str | None = None,
         exclude: bool = False,
         field_secured: bool = False,
+        secured_hot: bool = False,
+        personal_data: bool = False,
         clone: str | None = None,
     ):
         self.pg_type = pg_type
@@ -181,6 +183,8 @@ class ColumnSpec:
         self.calculated = calculated
         self.exclude = exclude
         self.field_secured = field_secured
+        self.secured_hot = secured_hot
+        self.personal_data = personal_data
         self.clone = clone
         self.capture_order = next(ColumnSpec._order_counter)
 
@@ -399,6 +403,8 @@ def derive_entity_decl(cls, table: str | None, schema: str | None) -> EntityDecl
             write_once=spec.write_once,
             js_type=spec.js_type,
             field_secured=spec.field_secured,
+            secured_hot=spec.secured_hot,
+            personal_data=spec.personal_data,
             clone=spec.clone or False,
         )
 

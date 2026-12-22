@@ -183,6 +183,20 @@ def with_column_constraints(meta, entity):
                 out["ref"] = {"entity_field": f'{col["key"]}_ref_entity', "key_field": f'{col["key"]}_ref_key'}
             else:
                 out["ref"] = {"entity": phys.ref_entity}
+        # `@FieldSecured` — the served secured+hot+personal_data facts are
+        # class facts (piece 3.5): the FE cross-references them with row-level
+        # presence for the shield-lock/shield-x affordances. `hot` is always
+        # explicit — the served meta states the real contract, never a
+        # misleading absence. `personal_data` is a marker: present when true.
+        if phys.field_secured is True:
+            out["secured"] = True
+            out["hot"] = phys.secured_hot is True
+            if phys.personal_data is True:
+                out["personal_data"] = True
+        # writeMode — the lifecycle is a class fact like `managed`: served
+        # write_once/write_only derive, never authored.
+        if phys.write_once is True:
+            out["write_once"] = True
         return out
 
     def with_audit_order(col):
@@ -238,7 +252,32 @@ def with_column_constraints(meta, entity):
         if col.get("kind") is None:
             phys_pg_type = normalize_pg_type(phys.inferred_pg_type)
             col_type = col.get("type")
+            # FLE class facts are derived, never authored (piece 3.5 — same
+            # doctrine as every derived prop): hand-authoring them is drift.
+            if any(col.get(k) is not None for k in ("secured", "hot", "personal_data", "ownership_edge")):
+                raise Error(
+                    f'withColumnConstraints[{cls}]: column "{col["key"]}" authors the secured class fact — '
+                    "secured/hot/personal_data/ownership_edge derive from the @FieldSecured/@OwnershipEdge declarations, never from authored meta"
+                )
+            # FLE query-power enforcement (piece 3.2 ratified): a COLD secured
+            # column is ciphertext at rest — no index, no ILIKE, no ORDER BY
+            # can ever exist for it. Query flags are forced OFF by derivation
+            # (the virtual-column precedent); authoring any of them truthy is
+            # a construction contradiction — boot error at declaration time.
+            cold_secured = phys.field_secured is True and phys.secured_hot is not True
+            if cold_secured:
+                contradicted = [f for f in QUERY_FLAGS if col.get(f) is True]
+                if contradicted:
+                    raise Error(
+                        f'withColumnConstraints[{cls}]: column "{col["key"]}" authors '
+                        + ", ".join(f"{f}:true" for f in contradicted)
+                        + " on a cold secured column — ciphertext carries no query power; either drop the flag"
+                        + ("" if len(contradicted) == 1 else "s")
+                        + " or declare @FieldSecured({ hot: true }) (RAM query index)"
+                    )
             def flag_default_for(f):
+                if cold_secured:
+                    return False
                 return _default_query_flag(f, col["key"], col_type, phys_pg_type)
             restated_flags = [
                 f for f in QUERY_FLAGS
