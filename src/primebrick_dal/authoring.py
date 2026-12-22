@@ -48,6 +48,7 @@ from .entity import (
     Column,
     EntityDecl,
 )
+from .meta_derivation import derive_persistence_meta, materialize_decl as _machine_materialize  # noqa: F401
 
 # ─── annotation → pg base type — exact mirror of entity-ts-to-pg.ts ─────────
 
@@ -441,10 +442,111 @@ def derive_entity_decl(cls, table: str | None, schema: str | None) -> EntityDecl
         (c for c in columns_by_group.values() if c.deletable_type),
         key=lambda c: _DELETABLE_GROUP_ORDER.index(c.deletable_type),
     )
-    all_columns = tuple(audit_cols + deletable_cols + key_cols + domain_cols)
+    all_columns = list(audit_cols + deletable_cols + key_cols + domain_cols)
+
+    # ── derivation-machine validation pass (W-DERIV.1) — the SAME machine the
+    # conformance tribunal measures byte-exact against the TS reference runs
+    # on the class facts at class-definition time: illegal declarations are
+    # boot-time refusals with the reference error contract, and the derived
+    # enrichments flow back into the decl — never a parallel validation spine.
+    machine_columns: dict = {}
+    machine_calculated: dict = {}
+
+    class _MachineSpec:
+        pass
+
+    def _machine_registration(prop: str, col: Column) -> dict:
+        reg = {"sqlName": col.name, "isKey": col.key, "isUnique": col.unique}
+        reg["nullable"] = col.nullable
+        reg["pgType"] = col.pg_type
+        if col.length is not None:
+            reg["length"] = col.length
+        if col.default_sql is not None:
+            reg["defaultSql"] = col.default_sql
+        if col.identity:
+            reg["keyGenerated"] = "identity"
+        if col.audit_type:
+            reg["isAuditable"] = True
+            reg["auditableType"] = col.audit_type.upper()
+        if col.deletable_type:
+            reg["isDeletable"] = True
+            reg["deletableType"] = col.deletable_type.upper()
+        if col.ref_entity is not None:
+            reg["refEntity"] = col.ref_entity
+        if col.sequence is not None:
+            seq = dict(col.sequence)
+            reg["seqBound"] = seq
+        if col.iana_of is not None:
+            reg["ianaOf"] = col.iana_of
+        if col.write_once:
+            reg["writeMode"] = "once"
+        if col.js_type is not None:
+            reg["jsType"] = col.js_type
+        if col.field_secured:
+            reg["fieldSecured"] = True
+            if col.secured_hot:
+                reg["securedHot"] = True
+            if col.personal_data:
+                reg["personalData"] = True
+        if col.clone:
+            ctype = col.clone if isinstance(col.clone, str) else "cloned_from"
+            reg["cloneType"] = ctype.upper()
+            reg["nullable"] = True
+            if ctype == "cloned_from":
+                reg["isClone"] = True
+        return reg
+
+    # declaration order drives the machine iteration — exactly the TS
+    # registration insertion order (the validation throw order is contract)
+    declaration_ordered = []
+    seen_names = set()
+    for c in all_columns:
+        declaration_ordered.append(c)
+        seen_names.add(c.name)
+    spec = _MachineSpec()
+    spec.table_name = table or cls.__name__
+    spec.table_schema = schema or "public"
+    spec.class_name = cls.__name__
+    spec.unique_indexes = {}
+    spec.index_specs = {}
+    spec.partition_child_of = None
+    spec.audit_trail = getattr(cls, "__audit_trail_pin__", False)
+    spec.events = None
+    cols_by_prop = {}
+    for name, (annotation, fspec) in fields.items():
+        if fspec is not None and fspec.exclude:
+            continue
+        if fspec is not None and fspec.calculated is not None:
+            machine_calculated[name] = {
+                "sqlName": name,
+                "expr": fspec.calculated,
+                "pgType": None,
+                "nullable": None,
+            }
+            continue
+        sql_name = (fspec.sql_name if fspec is not None and fspec.sql_name else name)
+        match = next((c for c in declaration_ordered if c.name == sql_name), None)
+        if match is not None:
+            cols_by_prop[name] = _machine_registration(name, match)
+    spec.columns = cols_by_prop
+    spec.calculated = machine_calculated
+    derived = derive_persistence_meta(spec)
+
+    # anonymized_at — the FLE privacy-erasure marker (piece 7.5 ratified,
+    # entity-decorators.ts:1799-1820): any entity carrying secured columns
+    # gains the system-owned write-once column. Physical at the END of the
+    # inventory — mirrors the reference insertion order (schema pipelines
+    # emit it additive); never user-writable: the erasure operation stamps
+    # it through the privileged path, domain input never carries it.
+    if "anonymized_at" in derived["columns"] and not any(c.name == "anonymized_at" for c in all_columns):
+        all_columns.append(
+            Column("anonymized_at", "timestamptz", nullable=True, write_once=True, js_type="instant")
+        )
+    all_columns = tuple(all_columns)
 
     # writable domain subset — never audit/deletable, never key, never
-    # server-generated identity/uuidv7 columns (those are never user input)
+    # server-generated identity/uuidv7 columns (those are never user input);
+    # never the system-owned erasure marker either.
     writable = []
     for c in key_cols + domain_cols:
         if c.key or c.identity:
