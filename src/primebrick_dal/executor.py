@@ -26,6 +26,7 @@ from decimal import Decimal
 
 from psycopg.types.json import Jsonb
 
+from primebrick_dal.query_plane import FleSecuredQueryError
 from primebrick_dal.field_write_path import (
     FleCustodyNotConfiguredError,
     FleSubjectRequiredError,
@@ -830,8 +831,32 @@ import re as _re
 UUID_V7_RE = _re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$", _re.IGNORECASE)
 
 
+FLE_ALIAS = "__fle"
+
+
 def _select_list(meta: WriteEntityMeta) -> str:
-    return ", ".join(f'{meta.qualified}."{c.name}" AS "{c.name}"' for c in meta.columns)
+    """The read projection — secured columns route to the ext join alias
+    (mirror of query-builder.ts renderProjection): the base table physically
+    cannot carry them, rows come back ciphertext-shaped and the entity-service
+    edge opens them."""
+    out = []
+    for c in meta.columns:
+        if getattr(c, "field_secured", False):
+            out.append(f'{FLE_ALIAS}."{c.name}" AS "{c.name}"')
+        else:
+            out.append(f'{meta.qualified}."{c.name}" AS "{c.name}"')
+    return ", ".join(out)
+
+
+def _fle_ext_join(meta: WriteEntityMeta) -> str | None:
+    """The census-driven ext join (mirror of query-builder.ts fleJoin): only
+    when the entity declares secured columns — cost-isolation by construction."""
+    if not any(getattr(c, "field_secured", False) for c in meta.columns):
+        return None
+    ext_qualified = f'"{meta.schema}"."{meta.table}_pii"'
+    return (
+        f'LEFT JOIN {ext_qualified} {FLE_ALIAS} ON {FLE_ALIAS}."entity_uuid" = {meta.qualified}."uuid"'
+    )
 
 
 def _deleted_scope(meta: WriteEntityMeta, mode):
@@ -860,6 +885,8 @@ def _render_filters(meta: WriteEntityMeta, filters, vals: list) -> str | None:
         col = meta.by_name(f["field"])
         if col is None:
             raise ValidationErrorDal(f"unknown filter column/property {f['field']}")
+        if getattr(col, "field_secured", False):
+            raise FleSecuredQueryError("filter", col.name)
         frag = f'{meta.qualified}."{col.name}" {f["op"]} ${len(vals) + 1}'
         vals.append(f["value"])
         operand = f.get("operand") or "AND"
@@ -875,6 +902,8 @@ def _render_sorting(meta: WriteEntityMeta, sorting) -> str | None:
         col = meta.by_name(srt["field"])
         if col is None:
             raise ValidationErrorDal(f"unknown sort column/property {srt['field']}")
+        if getattr(col, "field_secured", False):
+            raise FleSecuredQueryError("sort", col.name)
         parts.append(f'{meta.qualified}."{col.name}" {srt["dir"]}')
     return ", ".join(parts)
 
@@ -898,7 +927,9 @@ def build_read_select(meta: WriteEntityMeta, *, filters=None, sorting=None, dele
     projection = _select_list(meta)
     if include_total_window:
         projection += ', COUNT(*) OVER() AS "_total_records"'
-    sql = f"SELECT {projection} FROM {meta.qualified}{where}"
+    fle_join = _fle_ext_join(meta)
+    join_sql = f" {fle_join}" if fle_join else ""
+    sql = f"SELECT {projection} FROM {meta.qualified}{join_sql}{where}"
     order = _render_sorting(meta, sorting)
     if order:
         sql += f" ORDER BY {order}"

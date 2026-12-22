@@ -62,6 +62,36 @@ def quote_ident(part: str) -> str:
     return '"' + part.replace('"', '""') + '"'
 
 
+class FleSecuredQueryError(Exception):
+    """Query-oracle enforcement (mirror of query-builder.ts piece 5/8): a
+    filter/sort reaching the SQL plane on a secured column can never work
+    (random-iv ciphertext) and MUST fail fast typed — never the raw
+    missing-column SQL error, never a silent wrong answer."""
+
+    def __init__(self, where: str, sql_name: str):
+        super().__init__(
+            f"{where} references secured column '{sql_name}' — secured columns are never SQL-queryable "
+            "(the RAM query index is the only query plane); refusing the query instead of silently lying"
+        )
+        self.code = "FLE_SECURED_QUERY"
+
+
+def secured_keys_of(entity) -> set:
+    """The secured column property keys of an entity decl — empty for entities
+    without FLE (zero-cost absence) and for a None entity (raw-expression
+    consumers that never project base columns)."""
+    if entity is None:
+        return set()
+    return {c.name for c in getattr(entity, "columns", []) if getattr(c, "field_secured", False)}
+
+
+def assert_not_secured_ref(entity, key: str, where: str) -> None:
+    """The one enforcement funnel — every structured filter/sort reference
+    passes through here before reaching SQL."""
+    if key in secured_keys_of(entity):
+        raise FleSecuredQueryError(where, key)
+
+
 # ─── filter expression nodes — the python mirror of the reference Filter DSL ──
 # shapes: ("field_value", key, op, value, connector)
 #         ("group", [exprs], connector)
@@ -106,6 +136,7 @@ def render_filter(expr, entity, pg_type_of, w: ParamWriter, base_ref: str) -> st
         return f"{left_sql} {op} {right_sql}"
     # field_value
     _, key, op, value, _connector = expr
+    assert_not_secured_ref(entity, key, "filter")
     col_ref = f'{base_ref}.{quote_ident(key)}'
     if op in ("ILIKE", "LIKE") and like_needs_text_cast(key, pg_type_of(key)):
         left = f"CAST({col_ref} AS text)"

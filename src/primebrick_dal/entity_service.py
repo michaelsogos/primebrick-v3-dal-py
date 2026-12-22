@@ -196,7 +196,59 @@ class EntityService:
             if c.audit_type in (AUDIT_CREATED_BY, AUDIT_UPDATED_BY) or c.deletable_type == DELETABLE_DELETED_BY:
                 self._actor_columns.append(c.name)
 
-    # ── coercion guards — byte-exact wire messages (entity-service.ts:1572) ──
+    # ── FLE decrypt edge (W-FLE.4 — mirror of entity-service.ts decryptSecuredRows,
+    # piece 5 ratified): the ONE transition point where ciphertext becomes
+    # plaintext — transparent, role-independent, after the cache boundary
+    # (python carries no cache plane yet: trivially post-cache). Rows without
+    # ciphertext pass through at zero cost; ciphertext without custody is a
+    # thrown error, never a passthrough. ─────────────────────────────────────
+
+    def _secured_prop_keys(self):
+        return [c.name for c in self.entity.columns if getattr(c, "field_secured", False)]
+
+    def _decrypt_secured_rows(self, rows):
+        if not rows:
+            return
+        keys = self._secured_prop_keys()
+        if not keys:
+            return
+        from .field_read_path import (
+            deserialize_secured_scalars_in_place,
+            open_rows_secured_in_place,
+            row_carries_ciphertext,
+        )
+        if not any(row_carries_ciphertext(r, keys) for r in rows):
+            return
+        if self._fle_custody is None:
+            # ciphertext must never reach the wire — fail closed, never passthrough
+            from .field_write_path import FleCustodyNotConfiguredError
+            raise FleCustodyNotConfiguredError(
+                f"FLE read-path: {self.entity.entity_class} rows carry ciphertext but no custody port is configured "
+                "— ciphertext must never reach the wire"
+            )
+
+        def execute(sql, params):
+            cur = self.conn.execute(sql, params)
+            return cur.fetchall() if cur.description else []
+
+        open_rows_secured_in_place(
+            schema=self.entity.schema,
+            rows=rows,
+            secured_prop_keys=keys,
+            custody=self._fle_custody,
+            execute=execute,
+        )
+        # typed-scalar restoration (piece M5.0): non-string secured scalars seal
+        # as JSON write-side; the column type drives deserialization — text
+        # columns never parse.
+        pg_type_by_key = {}
+        from .query_plane import normalize_pg_type
+        for c in self.entity.columns:
+            if getattr(c, "field_secured", False):
+                pg_type_by_key[c.name] = normalize_pg_type(getattr(c, "pg_type", None) or getattr(c, "inferred_pg_type", None) or "") or None
+        deserialize_secured_scalars_in_place(rows, keys, pg_type_by_key)
+
+        # ── coercion guards — byte-exact wire messages (entity-service.ts:1572) ──
 
     def _coerce_positive_int(self, v, name, fallback):
         if v is None or v == "":
@@ -400,8 +452,24 @@ class EntityService:
         for c in self.entity.columns:
             if c.key and not c.unique and c.name != "uuid":
                 continue  # surrogate id — join plumbing, never wire
-            projections.append(f"{base_ref}.{quote_ident(c.name)}")
+            if getattr(c, "field_secured", False):
+                # FLE read-path (W-FLE.4, mirror of query-builder.ts renderProjection):
+                # secured columns project from the ext join alias ciphertext-shaped —
+                # the base table physically cannot carry them; the decrypt edge opens
+                # them at the service boundary, never in SQL.
+                projections.append(f"__fle.{quote_ident(c.name)}")
+            else:
+                projections.append(f"{base_ref}.{quote_ident(c.name)}")
         joins = []
+        # census-driven ext join (mirror of query-builder.ts fleJoin): only when the
+        # entity declares secured columns — cost-isolation by construction.
+        if any(getattr(c, "field_secured", False) for c in self.entity.columns):
+            schema, table = self.entity.schema, self.entity.table
+            joins.append((
+                f'{quote_ident(schema)}.{quote_ident(table + "_pii")}',
+                "__fle",
+                f"__fle.{quote_ident('entity_uuid')} = {base_ref}.{quote_ident('uuid')}",
+            ))
         for col in self._actor_columns:
             alias = _ACTOR_ALIAS[col]
             col_ref = f"{base_ref}.{quote_ident(col)}"
@@ -448,6 +516,13 @@ class EntityService:
         sort_key = q.get("sort_key") or default_sort.get("key") or "updated_at"
         sort_dir = "ASC" if str(q.get("sort_dir") or default_sort.get("dir") or "desc").upper() == "ASC" else "DESC"
         self._assert_sortable_key(sort_key)
+        # FLE query-oracle (W-FLE.4 — mirror of fleAssertNoSecuredQueryRefs):
+        # a secured sort key is admitted by the universe (physically resolvable)
+        # and fails fast typed HERE — never the raw missing-column SQL error.
+        _secured = {c.name for c in self.entity.columns if getattr(c, "field_secured", False)}
+        if sort_key in _secured:
+            from .query_plane import FleSecuredQueryError
+            raise FleSecuredQueryError("sort", sort_key)
 
         filters = []
         search_filter = self._build_search_filter(q)
@@ -516,9 +591,12 @@ class EntityService:
                     {"page": page, "last_page": last_page, "total": total},
                 )
 
+        rows = [{k: v for k, v in row.items() if k != "_total_records"} for row in rows]
+        # FLE decrypt edge — the ONE ciphertext→plaintext transition (W-FLE.4):
+        # after the fetch, before the wire shaping; in-place like the reference.
+        self._decrypt_secured_rows(rows)
         out_rows = []
         for row in rows:
-            row = {k: v for k, v in row.items() if k != "_total_records"}
             out_rows.append({k: _to_dto_value(v) for k, v in row.items()})
         return {
             "rows": out_rows,
@@ -548,6 +626,8 @@ class EntityService:
 
     def get(self, uuid, *, throw_if_not_found=True):
         row = execute_find_by_uuid(self.conn, self._write_meta, uuid, throw_if_not_found=throw_if_not_found)
+        if row is not None:
+            self._decrypt_secured_rows([row])
         return self._dto_row(row)
 
     def check_exists(self, conditions):
