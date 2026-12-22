@@ -196,6 +196,91 @@ class EntityService:
             if c.audit_type in (AUDIT_CREATED_BY, AUDIT_UPDATED_BY) or c.deletable_type == DELETABLE_DELETED_BY:
                 self._actor_columns.append(c.name)
 
+        # ── RAM query index keys (piece 6 ratified, W-FLE.5) — hot secured
+        # columns carry query power: the ONLY query plane ciphertext has.
+        # Lazy-constructed at first secured query; registered process-locally
+        # so the write-through feeds it. Completeness invariant by construction:
+        # pre-warm writes ride the scan, post-warm writes ride the write-through.
+        self._hot_secured_keys = {
+            c.name for c in entity.columns
+            if getattr(c, "field_secured", False) and getattr(c, "secured_hot", False)
+        }
+        self._ram_index = None
+
+    def _ensure_ram_index(self):
+        """The ONE construction path (mirror of entity-service.ts ensureRamIndex) —
+        whoever touches first constructs, the process-local registry reuses."""
+        if self._ram_index is not None:
+            return self._ram_index
+        if self._fle_custody is None:
+            raise RuntimeError(
+                f"FLE query-plane: {self.entity.entity_class} carries hot secured columns but no custody port is configured "
+                "— the RAM index cannot warm"
+            )
+        from .query_plane import normalize_pg_type
+        from .ram_index import ram_index_ensure
+
+        def execute(sql, params):
+            cur = self.conn.cursor()
+            try:
+                cur.execute(sql, params)
+                if cur.description is None:
+                    return []
+                cols_meta = [d.name if hasattr(d, "name") else d[0] for d in cur.description]
+                return [dict(zip(cols_meta, row)) for row in cur.fetchall()]
+            finally:
+                cur.close()
+
+        hot_cols = [c for c in self.entity.columns if c.name in self._hot_secured_keys]
+        columns = [
+            {
+                "property_key": c.name,
+                "sql_name": c.name,
+                "pg_type": normalize_pg_type(getattr(c, "pg_type", None) or getattr(c, "inferred_pg_type", None) or "") or None,
+            }
+            for c in hot_cols
+        ]
+        self._ram_index = ram_index_ensure(
+            self.entity.schema,
+            self.entity.table,
+            columns,
+            {"custody": self._fle_custody, "execute": execute},
+            (self.meta or {}).get("entity"),
+        )
+        return self._ram_index
+
+    @staticmethod
+    def _wrap_substring_like(op, value):
+        """SQL-plane substring wrapping parity: LIKE/ILIKE string values without
+        `%` are wrapped as `%value%` by the SQL filter translation — the index
+        evaluation applies the identical wrapping so the two planes answer
+        the same question."""
+        upper = str(op).upper()
+        if upper in ("ILIKE", "LIKE") and isinstance(value, str) and "%" not in value:
+            return f"%{value}%"
+        return value
+
+    @staticmethod
+    def _combine_uuid_sets(sets, connector):
+        """JS-Set-ordered combination — insertion order preserved (python dict
+        keys as the ordered-unique vessel): AND intersects in first-set order,
+        OR unions in concatenation order, exactly like the reference."""
+        if not sets:
+            return []
+        if str(connector).upper() == "OR":
+            out = {}
+            for s in sets:
+                for u in s:
+                    out.setdefault(u, None)
+            return list(out.keys())
+        out = {u: None for u in sets[0]}
+        for s in sets[1:]:
+            members = set(s)
+            for u in list(out.keys()):
+                if u not in members:
+                    del out[u]
+        return list(out.keys())
+
     # ── FLE decrypt edge (W-FLE.4 — mirror of entity-service.ts decryptSecuredRows,
     # piece 5 ratified): the ONE transition point where ciphertext becomes
     # plaintext — transparent, role-independent, after the cache boundary
@@ -408,6 +493,7 @@ class EntityService:
             return group([raw("1", "=", "0")], "AND")
         looks_like_uuid = bool(_UUID_RE.match(raw_text))
         ors = []
+        secured_search_keys = []
         base_ref = self.entity.qualified
         for f in fields:
             if f not in allowed:
@@ -435,9 +521,29 @@ class EntityService:
                     "OR",
                 ))
                 continue
+            if f in self._hot_secured_keys:
+                # RAM query index plane (piece 6): the ciphertext can never be
+                # ILIKE'd in SQL — the secured branches leave the SQL OR-group
+                # and evaluate in RAM; their matches re-enter as ONE uuid-IN
+                # branch inside the same OR, so cross-plane semantics stay a
+                # plain union — exact SQL truth, never an approximation.
+                secured_search_keys.append(f)
+                continue
             ors.append(fv(f, "ILIKE", needle, "OR"))
+        if secured_search_keys:
+            index = self._ensure_ram_index()
+            union = {}
+            for key in secured_search_keys:
+                for u in index.evaluate(key, "ILIKE", needle):
+                    union.setdefault(u, None)
+            if union:
+                ors.append(fv("uuid", "IN", list(union.keys()), "OR"))
         if ors:
             return group(ors, "OR")
+        if secured_search_keys:
+            # scope entirely secured + zero matches — the honest empty answer,
+            # never an unfiltered match-all
+            return group([raw("1", "=", "0")], "AND")
         return None
 
     # ── shape: projections + joins for the actor display columns ────────────
@@ -516,11 +622,12 @@ class EntityService:
         sort_key = q.get("sort_key") or default_sort.get("key") or "updated_at"
         sort_dir = "ASC" if str(q.get("sort_dir") or default_sort.get("dir") or "desc").upper() == "ASC" else "DESC"
         self._assert_sortable_key(sort_key)
-        # FLE query-oracle (W-FLE.4 — mirror of fleAssertNoSecuredQueryRefs):
-        # a secured sort key is admitted by the universe (physically resolvable)
-        # and fails fast typed HERE — never the raw missing-column SQL error.
+        # FLE query-oracle (W-FLE.4, refined W-FLE.5 — mirror of the reference
+        # extraction): a COLD secured sort key fails fast typed HERE — never the
+        # raw missing-column SQL error. A HOT key leaves the SQL plane entirely:
+        # the RAM sort plane below answers it (piece 6 ratified).
         _secured = {c.name for c in self.entity.columns if getattr(c, "field_secured", False)}
-        if sort_key in _secured:
+        if sort_key in _secured and sort_key not in self._hot_secured_keys:
             from .query_plane import FleSecuredQueryError
             raise FleSecuredQueryError("sort", sort_key)
 
@@ -530,9 +637,35 @@ class EntityService:
             filters.append(search_filter)
         conds = q.get("filters")
         if conds:
-            translated = self._translate_filters(conds, (q.get("connector") or "AND"))
-            if translated:
-                filters.extend(translated)
+            # RAM query index plane (piece 6): evaluate every hot-secured
+            # condition in RAM with SQL-operator fidelity, combine per the group
+            # connector, and inject the result as ONE synthetic `uuid IN`
+            # condition INSIDE the single translation — connector composition
+            # stays in the one chokepoint, exact by construction.
+            secured_conds = [c for c in conds if c.get("field") in self._hot_secured_keys]
+            plain_conds = [c for c in conds if c.get("field") not in self._hot_secured_keys]
+            impossible_secured = False
+            synthetic_uuid_cond = None
+            if secured_conds:
+                index = self._ensure_ram_index()
+                connector = (q.get("connector") or "AND").upper()
+                sets = [
+                    index.evaluate(c.get("field"), c.get("op"), self._wrap_substring_like(c.get("op"), c.get("value")))
+                    for c in secured_conds
+                ]
+                combined = self._combine_uuid_sets(sets, connector)
+                if combined:
+                    synthetic_uuid_cond = {"field": "uuid", "op": "IN", "value": combined}
+                elif connector != "OR":
+                    impossible_secured = True  # AND with empty secured intersection — the honest empty answer
+            if impossible_secured:
+                filters.append(group([raw("1", "=", "0")], "AND"))
+            else:
+                conditions = list(plain_conds) + ([synthetic_uuid_cond] if synthetic_uuid_cond else [])
+                if conditions:
+                    translated = self._translate_filters(conditions, (q.get("connector") or "AND"))
+                    if translated:
+                        filters.extend(translated)
 
         deleted_mode = self._coerce_deleted_records(q.get("deleted_records"))
         projections, joins = self._list_shape()
@@ -546,6 +679,60 @@ class EntityService:
             sorting = [(f"{base_ref}.{quote_ident(sort_key)}", sort_dir)]
 
         has_deleted_at = any(c.deletable_type == "deleted_at" for c in self.entity.columns)
+
+        # ── RAM index plane: secured sort keys (piece 6) ─────────────────
+        # SQL can never order ciphertext — when the sort key is a hot secured
+        # column the ordering comes from the index. Execution: the SQL plane
+        # narrows the rows (uuid-IN injections + plaintext predicates +
+        # deleted composition, no pagination, no ORDER BY), the index orders
+        # the survivors, the page slices in memory. Decrypt stays page-bounded
+        # (piece 5) — only the sliced rows open.
+        if sort_key in self._hot_secured_keys:
+            index = self._ensure_ram_index()
+            sql, params = build_select(
+                base_ref=base_ref,
+                projections=projections,
+                joins=joins,
+                filters=filters,
+                deleted_mode=deleted_mode,
+                has_deleted_at=has_deleted_at,
+                sorting=[],
+                limit=None,
+                offset=0,
+                include_total_records_window=False,
+                entity=self.entity,
+                pg_type_of=self._pg_type_of,
+            )
+            cur = self.conn.cursor()
+            try:
+                cur.execute(sql, params)
+                cols_meta = [d.name if hasattr(d, "name") else d[0] for d in cur.description]
+                all_rows = [{k: v for k, v in zip(cols_meta, tup)} for tup in cur.fetchall()]
+            finally:
+                cur.close()
+            survivors = {str(r["uuid"]) for r in all_rows}
+            ordered_uuids = index.sort_uuids(sort_key, sort_dir, survivors)
+            position = {u: i for i, u in enumerate(ordered_uuids)}
+            maxint = 9007199254740991  # Number.MAX_SAFE_INTEGER — the missing-position sentinel
+            all_rows.sort(key=lambda r: position.get(str(r["uuid"]), maxint))
+            total = len(all_rows)
+            start = (page - 1) * page_size
+            page_rows = all_rows[start:start + page_size]
+            if not page_rows and page > 1 and total > 0:
+                import math
+                last_page = math.ceil(total / page_size)
+                raise PageOutOfRangeError(
+                    f"Invalid page {page} — {total} record(s) fit {last_page} page(s)",
+                    {"page": page, "last_page": last_page, "total": total},
+                )
+            self._decrypt_secured_rows(page_rows)
+            out_rows = [{k: _to_dto_value(v) for k, v in row.items()} for row in page_rows]
+            return {
+                "rows": out_rows,
+                "page": page,
+                "page_size": page_size,
+                "total": total,
+            }
 
         def run_page(p, ps):
             sql, params = build_select(

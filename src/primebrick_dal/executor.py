@@ -486,6 +486,16 @@ def execute_add(conn, meta: WriteEntityMeta, payload: dict, actor: str, *, fle_c
                 meta.schema, fle_subject, secured_names, payload, fle_custody, execute
             )
             write_ext_row(meta.schema, meta.table, fle_subject, fle_sealed, execute)
+            # RAM query index write-through (piece 6.9, W-FLE.5): the plaintext
+            # is already in hand at seal time — zero extra decrypt, same
+            # operation. Eager by design: phantom entries never surface (final
+            # rows always come through SQL composition), missing entries would
+            # make queries lie.
+            from .ram_index import ram_index_write_through
+            ram_index_write_through(
+                meta.schema, meta.table, str(fle_subject),
+                {name: payload.get(name) for name in secured_names}, 1,
+            )
 
         entity_id = raw.get("id")
         entity_uuid = raw.get("uuid")
@@ -698,6 +708,16 @@ def execute_update(conn, meta: WriteEntityMeta, payload: dict, actor: str, *, fl
                 meta.schema, subject, secured_names, remaining, fle_custody, execute
             )
             write_ext_row(meta.schema, meta.table, subject, fle_sealed, execute)
+            # RAM query index write-through — same contract as the create path,
+            # version-stamped so out-of-order replays discard by construction.
+            from .ram_index import ram_index_write_through
+            _version_col = next((c.name for c in meta.columns if getattr(c, "role", None) == "version"), None)
+            _stamped = raw.get(_version_col) if _version_col else None
+            ram_index_write_through(
+                meta.schema, meta.table, subject,
+                {name: remaining.get(name) for name in secured_names},
+                int(_stamped) if _stamped is not None else None,
+            )
 
         merged = dict(old or {})
         merged.update({c.name: raw.get(c.name) for c in meta.columns})
