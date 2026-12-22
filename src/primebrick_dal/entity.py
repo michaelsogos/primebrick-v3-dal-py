@@ -56,6 +56,8 @@ class Column:
     write_once: bool = False        # @WriteOnce — insert-writable, never update-writable
     js_type: Optional[str] = None   # @Column({jsType}) codec hint — instant/decimal/vector/bigint
     field_secured: bool = False     # @FieldSecured — FLE sensitive data, lives in the _pii extension table
+    secured_hot: bool = False       # @FieldSecured({hot:true}) — RAM query index: ciphertext carries query power
+    personal_data: bool = False     # @FieldSecured({personal_data:true}) — erasure-cascade marker, served in meta
     clone: object = False           # @CloneField discriminant — cloned_from/cloned_at/cloned_by
 
     @property
