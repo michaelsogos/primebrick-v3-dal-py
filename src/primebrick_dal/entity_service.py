@@ -1061,14 +1061,30 @@ class EntityService:
                 raise
             drafts = tx_svc._event_buffer
             tx_svc._event_buffer = None
-            if self._event_port is not None:
-                for draft in drafts:
+            for draft in drafts:
+                if self._event_port is not None:
                     try:
                         self._event_port.emit(draft)
                     except Exception as exc:  # fire-and-forget — the write IS durable
                         import sys as _sys
 
                         print(f"event emission failed post-commit (isolated): {exc}", file=_sys.stderr)
+                # Local RAM-index coherence is SYNCHRONOUS (W-EV.2, mirror of
+                # dal.ts:711-717 — piece 9 ratified for the oblivion chain,
+                # correct for every write): the plaintext of a just-shredded
+                # row must not survive one instant longer than the keys in
+                # this process — waiting for the bus echo would leave a
+                # window. The echo still arrives and re-applies idempotently.
+                # For ordinary writes this re-applies what the write-through
+                # already indexed — idempotent by construction.
+                try:
+                    from .ram_index import ram_index_handle_entity_event_by_name
+
+                    ram_index_handle_entity_event_by_name(draft["event"]["entity"], draft["event"])
+                except Exception as exc:  # isolated per draft — never breaks the drain
+                    import sys as _sys
+
+                    print(f"ram index sync failed post-commit (isolated): {exc}", file=_sys.stderr)
             return out
 
     def audit(self, uuid, page, limit):

@@ -491,3 +491,40 @@ def ram_index_drop_row(schema, table_name, subject):
     if index is None:
         return
     index.drop_row(subject)
+
+
+# ─── entity-event dispatch (piece 6.9, W-EV.2) ───────────────────────────────
+# Mirror of ram-index.ts:473-505 — the platform wiring feeds every entity
+# event of owned entities here. Ciphertext-clean events carry no plaintext:
+# refreshRow refetches + re-opens in this instance's own trust domain.
+
+def ram_index_handle_entity_event(schema, table_name, uuid, action, version=None):
+    """Per-action dispatch — mirror of the reference: delete-family actions
+    drop the row outright; everything else refreshes (refetch + re-open —
+    shredded rows surface as absence and drop themselves inside refresh).
+    Cold/absent indexes skip: the lazy warm scans fresh state anyway, so no
+    coherence is ever lost by skipping."""
+    index = _registry.get(registry_key(schema, table_name))
+    if index is None:
+        return
+    if action in ("delete", "purge", "bulk_delete", "bulk_purge"):
+        index.drop_row(uuid)
+        return
+    index.refresh_row(uuid, version)
+
+
+def ram_index_handle_entity_event_by_name(entity_api_name, event):
+    """Event-envelope entry point — resolves the entity api name to the table
+    coordinates through the alias registry and delegates. Unknown/cold
+    entities no-op exactly like the reference: the lazy warm scans fresh
+    state, coherence is never lost by skipping."""
+    coords = _entity_alias_registry.get(entity_api_name)
+    if not coords:
+        return
+    ram_index_handle_entity_event(
+        coords["schema"],
+        coords["table_name"],
+        event.get("uuid"),
+        event.get("action"),
+        event.get("version"),
+    )

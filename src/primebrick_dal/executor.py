@@ -846,19 +846,18 @@ def obliviate_rows(conn, targets, *, actor: str):
 
     The primitive runs on the caller's channel exactly like the reference:
     inside a caller-managed transaction the acts join it atomically; on an
-    autocommit channel each statement is its own commit. The reference's
-    third act — the thin entity event — has no python counterpart yet (the
-    cross-instance events plane is a ledgered frontier): the in-process RAM
-    coherence the event carries in the reference is mirrored here DIRECTLY,
-    the same way the write path's write-through already is — the drop is
-    eager in-process, so a hot-column query never serves shredded plaintext
-    after the oblio returns. The eager drop diverges from the reference's
-    post-commit drain only in the mid-transaction-rollback corner (the index
-    would miss a row the database kept until the next warm scan) — accepted
-    and documented, matching the write-through doctrine already ratified.
+    autocommit channel each statement is its own commit. RAM-index coherence
+    is NOT this layer's concern — exactly like the reference obliviateRows,
+    which never touches the index: the eviction rides the thin entity event
+    (the reference's third act) through the emission-capable service layer —
+    `EntityService.obliviate_rows` — buffering inside the transaction and
+    draining post-COMMIT (W-EV.1/W-EV.2). Post-commit the handler refetches
+    the row, finds the secured values absent by physics, and drops the index
+    entries — a rolled-back oblio emits nothing and the index never lies,
+    closing the rollback corner the pre-events eager eviction carried.
+    Direct executor use without the service layer (the conformance testee)
+    measures the SQL facts only, mirroring the reference primitive exactly.
     """
-    from .ram_index import ram_index_drop_row
-
     for t in targets:
         schema = t["schema"]
         table = t["table"]
@@ -873,7 +872,6 @@ def obliviate_rows(conn, targets, *, actor: str):
             " WHERE uuid = %s",
             [uuid],
         )
-        ram_index_drop_row(schema, table, uuid)
 
 
 # ─── $n → %s placeholder translation (psycopg execution seam) ───────────────
