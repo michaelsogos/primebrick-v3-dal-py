@@ -59,6 +59,7 @@ class Column:
     secured_hot: bool = False       # @FieldSecured({hot:true}) — RAM query index: ciphertext carries query power
     personal_data: bool = False     # @FieldSecured({personal_data:true}) — erasure-cascade marker, served in meta
     clone: object = False           # @CloneField discriminant — cloned_from/cloned_at/cloned_by
+    reason_of: Optional[str] = None  # @ReasonOf — this column carries the transition reason OF the named source field
 
     @property
     def inferred_pg_type(self) -> str:

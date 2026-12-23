@@ -70,7 +70,7 @@ class MultipleRowsErrorDal(Exception):
 # ─── entity meta model (executor-facing, declaration-order preserving) ─────
 
 class WriteColumn:
-    def __init__(self, name, pg_type="text", role=None, unique=False, key=False, field_secured=False):
+    def __init__(self, name, pg_type="text", role=None, unique=False, key=False, field_secured=False, reason_of=None):
         self.name = name
         self.pg_type = pg_type
         self.role = role  # None|"id"|"uuid"|"created_at"|"created_by"|"updated_at"|"updated_by"|"version"|"deleted_at"|"deleted_by"
@@ -80,6 +80,10 @@ class WriteColumn:
         # the column physically lives in the <table>_pii extension, never in
         # the base row; the write funnel partitions it out before any SQL.
         self.field_secured = field_secured
+        # reason binding (W-RSN.1) — mirror of the reference @ReasonOf: this
+        # column physically carries the transition reason OF the named source
+        # field (e.g. deleted_at); resolve_reason_sets stamps it in-write.
+        self.reason_of = reason_of
 
 
 class WriteEntityMeta:
@@ -171,7 +175,7 @@ def write_meta_from_decl(decl):
         # exactly like canonicalPgType in the reference; the runtime-plane
         # bigint FLAVOR is the int8 canonical, never the alias spelling
         pg_type = "int8" if role == "version" else c.pg_type
-        columns.append(WriteColumn(c.name, pg_type, role=role, unique=c.unique, key=c.key, field_secured=getattr(c, 'field_secured', False)))
+        columns.append(WriteColumn(c.name, pg_type, role=role, unique=c.unique, key=c.key, field_secured=getattr(c, 'field_secured', False), reason_of=getattr(c, 'reason_of', None)))
     # domain input excludes the entity handles — id/uuid are server-managed
     # identity, never writable domain data (reference behavior: uuid is the
     # @Key handle, stamped at insert, never part of the writable payload)
@@ -753,6 +757,34 @@ def execute_update(conn, meta: WriteEntityMeta, payload: dict, actor: str, *, fl
         return shape_result(meta, raw)
 
 
+def resolve_reason_sets(meta: WriteEntityMeta, reasons):
+    """The @ReasonOf write-wiring resolution — mirror of the reference
+    resolveReasonSets (repository.ts:112-145). Keys of the write-options
+    reasons map are SOURCE FIELD sqlNames; each resolves to the derived
+    reason column via the declared binding (col.reason_of). Fail-closed: a
+    key with no binding on the entity is a construction error, never a
+    silent no-op — the caller must KNOW the reason was stored."""
+    out = []
+    for field, value in (reasons or {}).items():
+        col = next((c for c in meta.columns if getattr(c, "reason_of", None) == field), None)
+        if col is None:
+            raise ValidationErrorDal(
+                f'{meta.entity_class}: reasons key "{field}" names no @ReasonOf binding on the entity — '
+                "the key must be the source field of a declared @ReasonOf; the write is refused, never a silent no-op"
+            )
+        out.append({"sql_name": col.name, "value": value})
+    # The column reflects the CURRENT state of the watched field: when the
+    # write transitions deleted_at and no reason rides for its binding, the
+    # column is nulled in the same statement — a live row never carries a
+    # stale transition reason (the audit delta preserves the history).
+    deleted_at_col = next((c for c in meta.columns if c.role == "deleted_at"), None)
+    if deleted_at_col is not None:
+        binding = next((c for c in meta.columns if getattr(c, "reason_of", None) == deleted_at_col.name), None)
+        if binding is not None and not any(r["sql_name"] == binding.name for r in out):
+            out.append({"sql_name": binding.name, "value": None})
+    return out
+
+
 def _execute_soft_write(conn, meta: WriteEntityMeta, payload: dict, actor: str, *, restoring: bool) -> dict:
     opname = "restore" if restoring else "delete"
     action = "RESTORE" if restoring else "SOFT_DELETE"
@@ -766,6 +798,13 @@ def _execute_soft_write(conn, meta: WriteEntityMeta, payload: dict, actor: str, 
         delete_set = '"deleted_at" = NULL, "deleted_by" = NULL'
     else:
         delete_set = '"deleted_at" = clock_timestamp(), "deleted_by" = $1'
+    # @ReasonOf — transition reasons ride the SAME write: each resolved
+    # reason column joins the SET clause, one statement, the RETURNING
+    # captures it for the audit delta for free (repository.ts:3971-3978).
+    reason_set_sql = ""
+    for r in resolve_reason_sets(meta, payload.get("reasons")):
+        vals.append(r["value"])
+        reason_set_sql += f', "{r["sql_name"]}" = ${len(vals)}'
     # secured columns never ride the base table — not in INSERT/UPDATE,
     # not in RETURNING: the base row physically cannot carry them
     # (enforcement by construction), the projection is base truth only.
@@ -788,7 +827,7 @@ def _execute_soft_write(conn, meta: WriteEntityMeta, payload: dict, actor: str, 
         "  WHERE (SELECT count(*) FROM matched) > 1\n"
         "),\n"
         "w AS (\n"
-        f'  UPDATE {meta.qualified} SET {delete_set}, '
+        f'  UPDATE {meta.qualified} SET {delete_set}{reason_set_sql}, '
         '"updated_at" = clock_timestamp(), "updated_by" = $2, "version" = "version" + 1 '
         'WHERE "uuid" = $3 AND "version" = $4\n'
         "    AND NOT EXISTS (SELECT 1 FROM guard)\n"
@@ -1017,7 +1056,7 @@ class _BulkTx:
         return False
 
 
-def execute_delete_many(conn, meta: WriteEntityMeta, matches: list, actor: str, *, timeout_ms=None) -> dict:
+def execute_delete_many(conn, meta: WriteEntityMeta, matches: list, actor: str, *, timeout_ms=None, reasons=None) -> dict:
     """Bulk soft-delete — byte-faithful port of the reference deleteMany.
 
     matches: list of dicts carrying the row identity (`uuid`) and the
@@ -1128,6 +1167,13 @@ def execute_delete_many(conn, meta: WriteEntityMeta, matches: list, actor: str, 
         if version_col is not None and auditable:
             set_clauses.append(f'"version" = {table}."version" + 1')
 
+        # @ReasonOf — one scalar reason for the whole batch (reference Q3):
+        # the resolved reason column joins the SET clause as a fixed param —
+        # the temp table carries keys only and stays untouched.
+        for r in resolve_reason_sets(meta, reasons):
+            set_values.append(r["value"])
+            set_clauses.append(f'"{r["sql_name"]}" = ${len(set_values)}')
+
         # audit snapshot of rows about to be deleted (same transaction) —
         # gated on the trail exactly like write_audit_row: audit-columned
         # entities without a trail table stamp nothing.
@@ -1198,7 +1244,7 @@ def execute_delete_many(conn, meta: WriteEntityMeta, matches: list, actor: str, 
         raise
 
 
-def execute_restore_many(conn, meta: WriteEntityMeta, matches: list, actor: str, *, timeout_ms=None) -> dict:
+def execute_restore_many(conn, meta: WriteEntityMeta, matches: list, actor: str, *, timeout_ms=None, reasons=None) -> dict:
     """Bulk restore — byte-faithful port of the reference restoreMany.
 
     The undelete twin of execute_delete_many: same atomic temp-table
@@ -1301,6 +1347,13 @@ def execute_restore_many(conn, meta: WriteEntityMeta, matches: list, actor: str,
             set_clauses.append(f'"updated_by" = ${len(set_values)}')
         if version_col is not None and auditable:
             set_clauses.append(f'"version" = {table}."version" + 1')
+
+        # @ReasonOf — one scalar reason for the whole batch (reference Q3),
+        # with the auto-null semantics: restore clears the watched field, so
+        # a reason-less restore nulls the column in the same statement.
+        for r in resolve_reason_sets(meta, reasons):
+            set_values.append(r["value"])
+            set_clauses.append(f'"{r["sql_name"]}" = ${len(set_values)}')
 
         audit_enabled = bool(getattr(meta, "audit_trail", True) and auditable and actor is not None)
         if audit_enabled:

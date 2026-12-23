@@ -44,6 +44,7 @@ from .executor import (
     write_meta_from_decl,
 )
 from .types_uuid import new_uuid_v7
+from primebrick_core.reason_graph import match_reason_graph_row, resolve_reason_verdict
 from .query_plane import (
     TEXTLIKE_PG_TYPES,
     build_select,
@@ -56,6 +57,91 @@ from .query_plane import (
 )
 
 PAGE_SIZE_MAX = 250
+
+
+def evaluate_reason_mandates(conn, meta, destination: str, reasons: dict | None) -> dict:
+    """The reason-mandate evaluation of the write path — mirror of the
+    reference entity-service.ts evaluateReasonMandates. Runs BEFORE the write
+    in delete/restore (and the bulk twins), evaluates the DESTINATION STATE
+    of the watched field (never the operation type), and resolves the reason
+    mandate through the auto-derived companion entities:
+
+    - none  — the destination state mandates no reason: a provided one is
+              refused (writes must not silently absorb meaningless input).
+    - fixed — the graph fixes the vocabulary entry: silent enrichment, the
+              write rides with it, no caller interaction needed.
+    - ask   — the graph requires the caller to choose: missing or foreign
+              reasons are refused; the write NEVER happened.
+
+    Returns the enriched reasons map (never mutates the caller's dict)."""
+    out = dict(reasons or {})
+    deleted_at_col = next((c for c in meta.columns if c.role == "deleted_at"), None)
+    if deleted_at_col is None:
+        return out
+    parent_field = deleted_at_col.name
+    binding = next((c for c in meta.columns if getattr(c, "reason_of", None) == parent_field), None)
+    if binding is None:
+        return out
+    from datetime import datetime, timezone
+
+    vocab_table = f"{meta.table}_{parent_field}_reasons"
+    graph_table = f"{meta.table}_{parent_field}_reason_graphs"
+
+    # fixed-shape raw reads — mirror of the reference ReasonVocabReadShape /
+    # ReasonGraphReadShape repository reads: active rows only, schema-
+    # qualified; jsonb columns arrive parsed (psycopg3 native jsonb loader).
+    vocab_rows = [
+        {"uuid": str(r[0]), "label_key": r[1]}
+        for r in conn.execute(
+            f'SELECT uuid, label_key FROM "{meta.schema}"."{vocab_table}" WHERE deleted_at IS NULL'
+        ).fetchall()
+    ]
+    graph_rows = [
+        {"uuid": str(r[0]), "sort": r[1], "condition": r[2], "value": r[3]}
+        for r in conn.execute(
+            f'SELECT uuid, sort, condition, value FROM "{meta.schema}"."{graph_table}" WHERE deleted_at IS NULL'
+        ).fetchall()
+    ]
+
+    record = {parent_field: datetime.now(timezone.utc) if destination == "delete" else None}
+    matched = match_reason_graph_row(graph_rows, record)
+    verdict = resolve_reason_verdict(matched, [r["uuid"] for r in vocab_rows])
+    kind = verdict["kind"]
+
+    provided = out.get(parent_field)
+    if kind == "none":
+        if provided is not None:
+            raise ValidationError(
+                f"{meta.entity_class}: the destination state of this transition mandates no reason "
+                f"for the watched field — a provided reason is refused, never silently dropped"
+            )
+        return out
+    if kind == "fixed":
+        fixed_uuid = verdict["reason"]
+        vocab_row = next((r for r in vocab_rows if r["uuid"] == str(fixed_uuid)), None)
+        if vocab_row is None:
+            raise ValidationError(
+                f"{meta.entity_class}: the graph fixes a reason that no longer exists in the active vocabulary — "
+                "the write cannot silently fall back to another vocabulary entry"
+            )
+        out[parent_field] = vocab_row["label_key"]
+        return out
+    # ask
+    options = verdict.get("options") or [r["uuid"] for r in vocab_rows]
+    if provided is None:
+        raise ValidationError(
+            f"{meta.entity_class}: a reason is required for this transition — "
+            "the write is refused, never silently performed"
+        )
+    matched_vocab = [r for r in vocab_rows if r["uuid"] in {str(u) for u in options}]
+    if not any(r["label_key"] == provided for r in matched_vocab):
+        raise ValidationError(
+            f'{meta.entity_class}: reason "{provided}" is outside the matched active vocabulary '
+            "for this transition — the write is refused, never silently coerced"
+        )
+    return out
+
+
 
 _UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", re.IGNORECASE)
 
@@ -992,6 +1078,7 @@ class EntityService:
         with self._write_lock:
             resolved = self._resolve_actor(actor)
             before = self._fetch_full_row(uuid)
+            reasons = evaluate_reason_mandates(self.conn, self._write_meta, "delete", reasons)
             payload = {"uuid": uuid, "version": version, "reasons": reasons}
             row = execute_delete(self.conn, self._write_meta, payload, resolved)
             after = self._fetch_full_row(uuid)
@@ -1005,6 +1092,7 @@ class EntityService:
         with self._write_lock:
             resolved = self._resolve_actor(actor)
             before = self._fetch_full_row(uuid)
+            reasons = evaluate_reason_mandates(self.conn, self._write_meta, "restore", reasons)
             payload = {"uuid": uuid, "version": version, "reasons": reasons}
             row = execute_restore(self.conn, self._write_meta, payload, resolved)
             after = self._fetch_full_row(uuid)
@@ -1057,7 +1145,8 @@ class EntityService:
             return {"received": 0, "affected": 0}
         with self._write_lock:
             resolved = self._resolve_actor(actor)
-            result = execute_delete_many(self.conn, self._write_meta, items, resolved, timeout_ms=timeout_ms)
+            reasons = evaluate_reason_mandates(self.conn, self._write_meta, "delete", reasons)
+            result = execute_delete_many(self.conn, self._write_meta, items, resolved, timeout_ms=timeout_ms, reasons=reasons)
             uuids = [str(it["uuid"]) for it in items if it.get("uuid")]
             if result["affected"] > 0 and uuids:
                 entities = {"batch": new_uuid_v7(), "uuids": uuids}
@@ -1081,7 +1170,8 @@ class EntityService:
             return {"received": 0, "affected": 0}
         with self._write_lock:
             resolved = self._resolve_actor(actor)
-            result = execute_restore_many(self.conn, self._write_meta, items, resolved, timeout_ms=timeout_ms)
+            reasons = evaluate_reason_mandates(self.conn, self._write_meta, "restore", reasons)
+            result = execute_restore_many(self.conn, self._write_meta, items, resolved, timeout_ms=timeout_ms, reasons=reasons)
             uuids = [str(it["uuid"]) for it in items if it.get("uuid")]
             if result["affected"] > 0 and uuids:
                 entities = {"batch": new_uuid_v7(), "uuids": uuids}

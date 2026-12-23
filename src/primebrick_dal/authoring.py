@@ -163,6 +163,7 @@ class ColumnSpec:
         secured_hot: bool = False,
         personal_data: bool = False,
         clone: str | None = None,
+        reason_of: str | None = None,
     ):
         self.pg_type = pg_type
         self.length = length
@@ -183,6 +184,7 @@ class ColumnSpec:
         self.js_type = js_type
         self.calculated = calculated
         self.exclude = exclude
+        self.reason_of = reason_of
         self.field_secured = field_secured
         self.secured_hot = secured_hot
         self.personal_data = personal_data
@@ -401,9 +403,10 @@ def derive_entity_decl(cls, table: str | None, schema: str | None) -> EntityDecl
             ref_entity=spec.ref_entity,
             sequence=spec.sequence,
             iana_of=spec.iana_of,
-            write_once=spec.write_once,
+            write_once=spec.write_once or spec.reason_of is not None,  # @ReasonOf derives write-once — entity-decorators.ts:1509
             js_type=spec.js_type,
             field_secured=spec.field_secured,
+            reason_of=spec.reason_of,
             secured_hot=spec.secured_hot,
             personal_data=spec.personal_data,
             clone=spec.clone or False,
