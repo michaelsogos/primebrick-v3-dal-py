@@ -1083,6 +1083,252 @@ class _BulkTx:
         return False
 
 
+def _is_uuid_v7(value) -> bool:
+    """Mirror of the reference isUuidV7 — shape plus the version nibble."""
+    if not isinstance(value, str):
+        return False
+    if len(value) != 36:
+        return False
+    import re as _re
+
+    if not _re.match(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$", value):
+        return False
+    return value[14] == "7"
+
+
+def execute_add_many(conn, meta: WriteEntityMeta, rows: list, actor: str, *, fle_custody=None, timeout_ms=None) -> dict:
+    """Bulk insert — byte-faithful port of the reference addMany
+    (repository.ts:4623-4905) for the unique domain python can declare
+    today (single-column uniques — composite groups ride the matchBy
+    frontier).
+
+    rows: list of dicts — partial entities. The key set derives from the
+    FIRST row's present keys exactly like the reference; missing keys in
+    later rows read as null (the reference `rec[k] ?? null`).
+
+    Anatomy (mirror of the reference):
+    1. uuid v7 — app-injected uuids validate typed BEFORE any write.
+       DIVERGENCE-FIX (ledgered, cross-lane note in DECISIONS): rows
+       omitting uuid receive one app-side here, so the bulk_create events
+       cover EVERY inserted row — the reference emits events only for
+       input-carried uuids and goes silent on the common path, violating
+       the ratified never-silent doctrine. The DB default stays as the
+       backstop for direct SQL; the byte-level divergence materializes
+       only in the defaulting path, never when the caller injects.
+    2. FLE interception — per-row base/secured partition; secured bytes
+       NEVER enter the temp table (the base row physically cannot carry
+       them); seal + ext write ride the SAME transaction as the insert —
+       never an orphan key of a failed write.
+    3. Temp-table machine — CREATE TEMP TABLE ON COMMIT DROP AS SELECT …
+       WHERE false (types derive FROM THE REAL TABLE); batched payload
+       staging with audit columns inline (created/updated_at
+       clock_timestamp(), created/updated_by the actor, version 1);
+       conflict detection as ONE set-based join over the unique domain —
+       pg_raise ERR04 (any conflict on a live row) / ERR05 (every conflict
+       soft-deleted) with up to 10 offenders in DETAIL aborts the whole
+       transaction before any write; one INSERT … SELECT final write.
+    4. No audit rows — the reference addMany carries NONE (measured
+       asymmetry with the single add; conformance is exact).
+
+    Returns {"received", "affected"} — the reference BulkResult.
+    """
+    if len(rows) == 0:
+        return {"received": 0, "affected": 0}
+
+    # ── key derivation — first row's present keys, pk identity excluded ───
+    first = rows[0]
+    keys = [k for k in first.keys() if first.get(k) is not None]
+    keys = [k for k in keys if meta.by_name(k) is None or meta.by_name(k).role != "id"]
+
+    # uuid — divergence-fix defaulting + v7 guard, in the key set always
+    uuid_col = meta.col("uuid")
+    secured_names_all = [c.name for c in meta.columns if getattr(c, "field_secured", False)]
+    any_secured_declared = len(secured_names_all) > 0
+    if uuid_col is not None:
+        if "uuid" not in keys:
+            keys = ["uuid"] + keys
+        for rec in rows:
+            if rec.get("uuid") is not None:
+                if not _is_uuid_v7(str(rec["uuid"])):
+                    raise ValidationErrorDal(
+                        f"{meta.entity_class}: 'uuid' must be a uuid v7 value, got {rec['uuid']}"
+                    )
+            else:
+                rec["uuid"] = new_uuid_v7()
+
+    if len(keys) == 0:
+        raise ValidationErrorDal("addMany: no columns to insert (all undefined?)")
+    for k in keys:
+        if meta.by_name(k) is None:
+            raise ValidationErrorDal(f"addMany: unknown column/property {k}")
+
+    # ── FLE partition — per-row split; the staged payload NEVER carries
+    #    secured bytes. Rows whose secured values are absent (key missing)
+    #    contribute no secured write exactly like the single add.
+    secured_by_row = []  # parallel to rows: {col_name: plaintext} or {}
+    rows_need_fle = False
+    if any_secured_declared:
+        for rec in rows:
+            split = {k: rec[k] for k in rec.keys() if k in secured_names_all and rec.get(k) is not None}
+            secured_by_row.append(split)
+            if split:
+                rows_need_fle = True
+        if rows_need_fle:
+            if fle_custody is None:
+                raise FleCustodyNotConfiguredError(
+                    f'addMany on secured fields of "{meta.schema}"."{meta.table}" without an injected custody port — '
+                    "sealing is impossible, so the write is impossible (fail-closed by construction)"
+                )
+            if uuid_col is None:
+                raise FleSubjectRequiredError(
+                    f"addMany: {meta.entity_class} declares secured fields but has no uuid column — the key subject cannot exist"
+                )
+    else:
+        secured_by_row = [{} for _ in rows]
+
+    base_keys = [k for k in keys if k not in secured_names_all]
+
+    # ── audit columns join the staged set when absent — mirror of the
+    #    reference auditCols loop (created/updated_at → clock_timestamp
+    #    inline, created/updated_by → actor, version → 1).
+    audit_cols = []
+    for role in ("created_at", "updated_at", "created_by", "updated_by", "version"):
+        c = meta.col(role)
+        if c is not None and actor is not None and c.name not in base_keys and c.name not in audit_cols:
+            audit_cols.append(c.name)
+
+    all_keys = list(base_keys) + audit_cols
+    table = meta.qualified
+    tmp_name = f"tmp_add_{meta.table}_{_bulk_hex16()}"
+    q = chr(34)
+
+    tx = _BulkTx(conn, timeout_ms)
+    tx.__enter__()
+    try:
+        # 1. temp table — column types derive FROM THE REAL TABLE (the
+        #    runtime meta does not resolve pg types; re-deriving them here
+        #    would silently degrade to text — uuid = text join errors).
+        tmp_cols_sql = ", ".join(f"{q}{k}{q}" for k in all_keys)
+        _execute_pg(
+            conn,
+            f'CREATE TEMP TABLE "{tmp_name}" ON COMMIT DROP AS SELECT {tmp_cols_sql} FROM {table} WHERE false',
+            [],
+        )
+
+        # 2. batched payload staging — domain values via the write adapter;
+        #    audit columns inline exactly like the reference tuple loop.
+        batch_sz = _bulk_auto_batch_size(len(all_keys))
+        for start in range(0, len(rows), batch_sz):
+            batch = rows[start : start + batch_sz]
+            values = []
+            tuples = []
+            for rec in batch:
+                params = []
+                for k in base_keys:
+                    if k in secured_names_all:
+                        # secured bytes NEVER stage — the base insert carries
+                        # NULL there; the ext row is the only home
+                        params.append("NULL")
+                        continue
+                    raw = rec.get(k)
+                    values.append(_adapt_write_param(meta.by_name(k), raw))
+                    params.append(f"${len(values)}")
+                for ak in audit_cols:
+                    if ak in ("created_at", "updated_at"):
+                        params.append("clock_timestamp()")
+                    elif ak in ("created_by", "updated_by"):
+                        values.append(actor)
+                        params.append(f"${len(values)}")
+                    elif ak == "version":
+                        values.append(1)
+                        params.append(f"${len(values)}")
+                    else:
+                        params.append("NULL")
+                tuples.append("(" + ", ".join(params) + ")")
+            _execute_pg(conn, f'INSERT INTO "{tmp_name}" ({tmp_cols_sql}) VALUES {", ".join(tuples)}', values)
+            tx.assert_alive("addMany")
+
+        # 3. conflict detection — one set-based join over the unique domain;
+        #    a single pg_raise aborts the transaction carrying the total
+        #    count plus up to 10 offenders in DETAIL. ERR04 = at least one
+        #    conflict on a live row; ERR05 only when every conflict hits a
+        #    soft-deleted row. Composite groups ride the matchBy frontier —
+        #    python today declares single-column uniques only.
+        unique_cols = [c for c in meta.unique_domain if c.name in base_keys]
+        if unique_cols:
+            preds = []
+            whens_c = []
+            whens_k = []
+            for c in unique_cols:
+                ref = f"tmp.{q}{c.name}{q}"
+                pred = f'(t.{q}{c.name}{q} IS NOT DISTINCT FROM {ref} AND {ref} IS NOT NULL)'
+                preds.append(pred)
+                whens_c.append(f"WHEN {pred} THEN '{c.name}'")
+                whens_k.append(f"WHEN {pred} THEN jsonb_build_object('{c.name}', {ref}::text)")
+            join_or = "\n        OR ".join(preds)
+            constraint_case = " ".join(whens_c)
+            keys_case = " ".join(whens_k)
+            deleted_sel = 't."deleted_at"' if meta.col("deleted_at") is not None else "NULL"
+            uuid_sel = 't."uuid"' if uuid_col is not None else "NULL"
+            tmp_uuid_sel = f'tmp.{q}uuid{q}' if uuid_col is not None and "uuid" in all_keys else "NULL"
+            conflict_sql = f"""WITH conf AS (
+  SELECT {uuid_sel} AS c_uuid, {tmp_uuid_sel} AS c_input_uuid,
+         {deleted_sel} AS c_deleted_at,
+         CASE {constraint_case} END AS c_constraint,
+         CASE {keys_case} END AS c_keys
+  FROM "{tmp_name}" tmp
+  JOIN {table} t ON {join_or}
+),
+agg AS (SELECT count(*) AS n, bool_and(c_deleted_at IS NOT NULL) AS all_del FROM conf),
+det AS (
+  SELECT coalesce(jsonb_agg(to_jsonb(x)), '[]'::jsonb) AS rows
+  FROM (
+    SELECT c_uuid AS uuid, c_input_uuid AS input_uuid,
+           CASE WHEN c_deleted_at IS NOT NULL THEN 'ERR05' ELSE 'ERR04' END AS code,
+           (c_deleted_at IS NOT NULL) AS deleted, c_constraint AS "constraint",
+           c_keys AS keys
+    FROM conf LIMIT 10
+  ) x
+)
+SELECT public.pg_raise(
+  CASE WHEN agg.all_del THEN 'ERR05' ELSE 'ERR04' END,
+  'addMany: unique constraint violation on {meta.entity_class}',
+  jsonb_build_object(
+    'entity', '{meta.entity_class}',
+    'table', '{meta.schema}.{meta.table}',
+    'conflicts', agg.n,
+    'rows', det.rows
+  )::text
+)
+FROM agg, det
+WHERE agg.n > 0"""
+            _execute_pg(conn, conflict_sql, [])
+            tx.assert_alive("addMany")
+
+        # 4. final write — one INSERT from the temp table
+        cur = _execute_pg(conn, f'INSERT INTO {table} ({tmp_cols_sql}) SELECT {tmp_cols_sql} FROM "{tmp_name}"', [])
+        affected = cur.rowcount if cur.rowcount is not None else 0
+
+        # 5. FLE seal + ext write — inside the SAME transaction: the base
+        #    rows, the key custody rows and the ext rows commit atomically
+        #    or not at all (piece 4 ratified — never an orphan key of a
+        #    failed write).
+        if rows_need_fle:
+            execute = _fle_execute_channel(conn)
+            for rec, split in zip(rows, secured_by_row):
+                if not split:
+                    continue
+                subject = str(rec["uuid"])
+                sealed = seal_secured_values(meta.schema, subject, list(split.keys()), rec, fle_custody, execute)
+                write_ext_row(meta.schema, meta.table, subject, sealed, execute)
+
+        tx.commit()
+        return {"received": len(rows), "affected": affected}
+    except BaseException:
+        tx.abort()
+        raise
+
+
 def execute_delete_many(conn, meta: WriteEntityMeta, matches: list, actor: str, *, timeout_ms=None, reasons=None) -> dict:
     """Bulk soft-delete — byte-faithful port of the reference deleteMany.
 
