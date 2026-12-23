@@ -102,6 +102,7 @@ def build_draft(
     before,
     after,
     delta,
+    entities=None,
 ) -> dict:
     """The event MINUS service/subject — the port stamps both."""
     # key insertion order is wire-contractual (the golden serializes it):
@@ -124,6 +125,7 @@ def build_draft(
             "after": _wire_normalize(after),
             "delta": _wire_normalize(delta),
         },
+        **({"entities": entities} if entities is not None else {}),
     }
 
 

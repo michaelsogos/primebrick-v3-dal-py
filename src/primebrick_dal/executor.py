@@ -827,6 +827,370 @@ def execute_restore(conn, meta: WriteEntityMeta, payload: dict, actor: str) -> d
     return _execute_soft_write(conn, meta, payload, actor, restoring=True)
 
 
+# ─── bulk write plane (W-EV.3a) — TEMP-TABLE bulk machinery ─────────────────
+# Mirror of the reference repository deleteMany anatomy (repository.ts:5095-5300):
+# stream match keys into a temp table, diagnose before writing, one set-based
+# UPDATE ... FROM, audit atomically, all inside one transaction with a wall-clock
+# budget enforced twice (PG-side statement_timeout + client-side deadline).
+
+BULK_TIMEOUT_MS = 1800000  # mirror of the reference bulkTimeoutMs default (30min)
+
+
+def _bulk_auto_batch_size(column_count: int) -> int:
+    """Auto-calculate safe batch size to stay under PG's 65535 parameter limit
+    — mirror of the reference autoBatchSize."""
+    return min(1000, 65535 // max(1, column_count))
+
+
+def _bulk_join_predicate(left: str, right: str, match_cols: list) -> str:
+    return " AND ".join(f'{left}."{c}" = {right}."{c}"' for c in match_cols)
+
+
+def _escape_literal(value: str) -> str:
+    return "'" + value.replace("'", "''") + "'"
+
+
+def _bulk_ambiguous_sql(meta: WriteEntityMeta, match_cols: list, tmp_name: str, op: str) -> str:
+    """One set-based aggregate: any tmp item matching >1 row raises ERR10 and
+    aborts the whole transaction before any write — byte-mirror of the
+    reference bulkAmbiguousSql."""
+    join = _bulk_join_predicate("t", "tmp", match_cols)
+    table = meta.qualified
+    return f"""WITH dup AS (
+  SELECT tmp.row_ix, count(*) AS hits
+  FROM "{tmp_name}" tmp
+  JOIN {table} t ON {join}
+  GROUP BY tmp.row_ix
+  HAVING count(*) > 1
+),
+det AS (
+  SELECT coalesce(jsonb_agg(to_jsonb(x)), '[]'::jsonb) AS rows
+  FROM (SELECT row_ix, hits FROM dup ORDER BY row_ix LIMIT 10) x
+)
+SELECT public.pg_raise(
+  'ERR10',
+  {_escape_literal(f"{op}: ambiguous identity — item(s) matched multiple rows on {meta.entity_class}")},
+  jsonb_build_object(
+    'entity', {_escape_literal(meta.entity_class)},
+    'table', {_escape_literal(f"{meta.schema}.{meta.table}")},
+    'rows', det.rows
+  )::text
+)
+FROM det
+WHERE EXISTS (SELECT 1 FROM dup)"""
+
+
+def _bulk_stale_diagnose_sql(meta: WriteEntityMeta, match_cols: list, tmp_name: str, version_col: str, op: str) -> str:
+    """Stale/vanished/incoherent rows — one pg_raise (ERR01; ERR03 when every
+    failed row vanished; ERR10 on incoherent partial identity) aborting the
+    whole transaction before any write. Byte-mirror of the reference
+    bulkStaleDiagnoseSql. Single-column uuid identity carries no partial-
+    identity probes — the reference probeCols is empty for one match column,
+    degenerating to the two-way CASE exactly like here."""
+    join_pred = _bulk_join_predicate("t", "tmp", match_cols)
+    table = meta.qualified
+    input_cols = ", ".join(f"'{c}', tmp." + chr(34) + c + chr(34) for c in match_cols)
+    per_row_code = "CASE WHEN s_vanished THEN 'ERR03' ELSE 'ERR01' END"
+    batch_code = "CASE WHEN bool_and(s_vanished) THEN 'ERR03' ELSE 'ERR01' END"
+    return f"""WITH st AS (
+  SELECT tmp.row_ix AS s_ix, jsonb_build_object({input_cols}) AS s_match,
+         t."uuid" AS s_pk,
+         t."{version_col}" AS s_actual, tmp.expected_version AS s_expected,
+         (t."uuid" IS NULL) AS s_vanished
+  FROM "{tmp_name}" tmp
+  LEFT JOIN {table} t ON {join_pred}
+  WHERE t."uuid" IS NULL OR t."{version_col}" IS DISTINCT FROM tmp.expected_version
+),
+agg AS (SELECT count(*) AS n, {batch_code} AS code FROM st),
+det AS (
+  SELECT coalesce(jsonb_agg(to_jsonb(x)), '[]'::jsonb) AS rows
+  FROM (
+    SELECT s_ix AS row_ix, s_pk AS pk, s_match AS match,
+           s_expected AS expected_version, s_actual AS actual_version,
+           s_vanished AS vanished,
+           {per_row_code} AS code
+    FROM st ORDER BY s_ix LIMIT 10
+  ) x
+)
+SELECT public.pg_raise(
+  agg.code,
+  {_escape_literal(f"{op}: stale or missing rows on {meta.entity_class}")},
+  jsonb_build_object(
+    'entity', {_escape_literal(meta.entity_class)},
+    'table', {_escape_literal(f"{meta.schema}.{meta.table}")},
+    'stale', agg.n,
+    'rows', det.rows
+  )::text
+)
+FROM agg, det
+WHERE agg.n > 0"""
+
+
+def _bulk_hex16() -> str:
+    import secrets
+
+    return secrets.token_hex(8)
+
+
+class BulkTimeoutErrorDal(Exception):
+    js_name = "BulkTimeoutError"
+    code = "BULK_TIMEOUT"
+
+
+class OptimisticLockErrorDal(Exception):
+    js_name = "OptimisticLockError"
+    code = "ERR01"
+
+
+class MatchSelectorErrorDal(Exception):
+    js_name = "MatchSelectorError"
+    code = "ERR09"
+
+
+class _BulkTx:
+    """The reference bulkBegin discipline on one psycopg connection: when the
+    caller's channel is already inside a transaction the bulk op joins it
+    (owned=False — no BEGIN, no COMMIT: the caller owns the boundary exactly
+    like dal.transaction in the reference); on an autocommit channel the op
+    opens its own transaction (owned=True) so the multi-statement script is
+    atomic by construction. The budget is enforced twice like the reference:
+    SET LOCAL statement_timeout bounds each statement PG-side, the deadline
+    is checked between statements so the whole op cannot outlive the budget
+    even across many fast statements."""
+
+    def __init__(self, conn, timeout_ms=None):
+        self.conn = conn
+        self.timeout_ms = timeout_ms if timeout_ms is not None else BULK_TIMEOUT_MS
+        self.owned = False
+        self.deadline = None
+        self._txctx = None
+
+    def __enter__(self):
+        status = self.conn.info.transaction_status
+        # psycopg pq enum: 0=IDLE (no open transaction), 2=INTRANS, 3=INERROR.
+        # On the autocommit channel outside any block the status is IDLE.
+        self.owned = int(status) == 0
+        if self.owned:
+            self._txctx = self.conn.transaction()
+            self._txctx.__enter__()
+        if self.timeout_ms and self.timeout_ms > 0:
+            _execute_pg(self.conn, f"SET LOCAL statement_timeout TO {int(self.timeout_ms)}", [])
+            import time as _time
+
+            self.deadline = _time.time() + self.timeout_ms / 1000.0
+        return self
+
+    def assert_alive(self, op: str):
+        if self.deadline is not None:
+            import time as _time
+
+            if _time.time() >= self.deadline:
+                raise BulkTimeoutErrorDal(f"{op}: exceeded bulk operation timeout — transaction rolled back")
+
+    def commit(self):
+        if self.owned and self._txctx is not None:
+            self._txctx.__exit__(None, None, None)
+            self._txctx = None
+
+    def abort(self):
+        if self.owned and self._txctx is not None:
+            import sys
+
+            try:
+                self._txctx.__exit__(*sys.exc_info())
+            except Exception:
+                pass
+            self._txctx = None
+
+    def __exit__(self, exc_type, exc, tb):
+        # the disciplined paths (commit/abort) own the outcome — this guard
+        # only covers an exception escaping before either ran.
+        if self._txctx is not None:
+            self.abort()
+        return False
+
+
+def execute_delete_many(conn, meta: WriteEntityMeta, matches: list, actor: str, *, timeout_ms=None) -> dict:
+    """Bulk soft-delete — byte-faithful port of the reference deleteMany.
+
+    matches: list of dicts carrying the row identity (`uuid`) and the
+    caller-observed `version` (strict on auditable entities — missing in ANY
+    item refuses the whole batch typed before any write). The operation is
+    all-or-nothing: temp-table staging, ambiguity guard (ERR10), stale/
+    vanished diagnosis (ERR01/ERR03), one UPDATE ... FROM, race guard on the
+    affected count, audit rows atomically in the same transaction, then the
+    caller's layer emits the thin per-row bulk_delete events.
+
+    Returns {"received", "affected"} exactly like the reference BulkResult.
+    """
+    if len(matches) == 0:
+        return {"received": 0, "affected": 0}
+
+    # ── identity resolution — the reference resolveBulkMatchColumns for the
+    #    uuid identity path (the wire contract; composite matchBy selectors
+    #    are internal machinery that lands with its own wave).
+    uuid_col = meta.col("uuid")
+    if uuid_col is None:
+        raise ValidationErrorDal(f"deleteMany: entity {meta.entity_class} has no uuid column — bulk identity cannot resolve")
+    present = [m.get("uuid") is not None for m in matches]
+    if not all(present):
+        ix = present.index(False)
+        raise MatchSelectorErrorDal(
+            f"deleteMany on {meta.entity_class}: 'uuid' is required in every item"
+            f" — missing at index {ix}"
+        )
+    match_cols = ["uuid"]
+
+    is_deletable = meta.col("deleted_at") is not None or meta.col("deleted_by") is not None
+    if not is_deletable:
+        raise ValidationErrorDal(f"Entity {meta.entity_class} has no @DeletableField — cannot soft delete")
+
+    deleted_at_col = meta.col("deleted_at")
+    deleted_by_col = meta.col("deleted_by")
+    updated_at_col = meta.col("updated_at")
+    updated_by_col = meta.col("updated_by")
+    version_col = meta.col("version")
+    auditable = version_col is not None
+
+    # ── per-row optimistic concurrency — strict: every match object must carry
+    #    the caller-observed version on auditable entities (mirror of
+    #    extractExpectedVersions).
+    versions = [None] * len(matches)
+    guard = version_col is not None
+    if guard:
+        missing = []
+        for i, rec in enumerate(matches):
+            v = rec.get("version")
+            if v is None:
+                missing.append({"index": i, "input": rec.get("uuid")})
+            else:
+                versions[i] = int(v)
+        if missing:
+            raise MissingVersionErrorDal(
+                f"deleteMany: {len(missing)} of {len(matches)} rows are missing 'version' — bulk deleteMany on auditable "
+                f"{meta.entity_class} is all-or-nothing and requires the caller-observed version per row."
+            )
+
+    table = meta.qualified
+    tmp_name = f"tmp_delete_{meta.table}_{_bulk_hex16()}"
+    tmp_old_name = None
+
+    tx = _BulkTx(conn, timeout_ms)
+    tx.__enter__()
+    try:
+        # 1. temp table: row_ix + identity columns (+ expected_version)
+        tmp_sel_cols = ["NULL::bigint AS row_ix", '"uuid"'] + (["NULL::integer AS expected_version"] if guard else [])
+        _execute_pg(
+            conn,
+            f'CREATE TEMP TABLE "{tmp_name}" ON COMMIT DROP AS SELECT {", ".join(tmp_sel_cols)} FROM {table} WHERE false',
+            [],
+        )
+
+        # 2. batch INSERT match keys (+ expected_version)
+        batch_sz = _bulk_auto_batch_size(len(match_cols) + 1 + (1 if guard else 0))
+        for start in range(0, len(matches), batch_sz):
+            batch = matches[start : start + batch_sz]
+            values = []
+            tuples = []
+            for bi, rec in enumerate(batch):
+                values.append(start + bi)
+                ph = [f"${len(values)}"]
+                values.append(str(rec["uuid"]))
+                ph.append(f"${len(values)}")
+                if guard:
+                    values.append(versions[start + bi])
+                    ph.append(f"${len(values)}")
+                tuples.append("(" + ", ".join(ph) + ")")
+            cols = "row_ix, uuid" + (", expected_version" if guard else "")
+            _execute_pg(conn, f'INSERT INTO "{tmp_name}" ({cols}) VALUES {", ".join(tuples)}', values)
+            tx.assert_alive("deleteMany")
+
+        # 3. SET clause — fixed columns, values inline as params
+        set_clauses = []
+        set_values = []
+        if deleted_at_col is not None:
+            set_clauses.append('"deleted_at" = clock_timestamp()')
+        if deleted_by_col is not None and auditable and actor is not None:
+            set_values.append(actor)
+            set_clauses.append(f'"deleted_by" = ${len(set_values)}')
+        if updated_at_col is not None and auditable and actor is not None:
+            set_clauses.append('"updated_at" = clock_timestamp()')
+        if updated_by_col is not None and auditable and actor is not None:
+            set_values.append(actor)
+            set_clauses.append(f'"updated_by" = ${len(set_values)}')
+        if version_col is not None and auditable:
+            set_clauses.append(f'"version" = {table}."version" + 1')
+
+        # audit snapshot of rows about to be deleted (same transaction) —
+        # gated on the trail exactly like write_audit_row: audit-columned
+        # entities without a trail table stamp nothing.
+        audit_enabled = bool(getattr(meta, "audit_trail", True) and auditable and actor is not None)
+        if audit_enabled:
+            tmp_old_name = f"tmp_old_{meta.table}_{_bulk_hex16()}"
+            join_pred = _bulk_join_predicate("t", "tmp", match_cols)
+            _execute_pg(
+                conn,
+                f'CREATE TEMP TABLE "{tmp_old_name}" ON COMMIT DROP AS SELECT t.* FROM {table} t '
+                f'INNER JOIN "{tmp_name}" tmp ON {join_pred}',
+                [],
+            )
+
+        # ambiguity guard — before any write
+        _execute_pg(conn, _bulk_ambiguous_sql(meta, match_cols, tmp_name, "deleteMany"), [])
+
+        # version guard pre-check — stale/vanished/incoherent rows abort
+        if guard:
+            _execute_pg(conn, _bulk_stale_diagnose_sql(meta, match_cols, tmp_name, "version", "deleteMany"), [])
+            tx.assert_alive("deleteMany")
+
+        join_pred = _bulk_join_predicate(table, "tmp", match_cols)
+        sql = (
+            f"UPDATE {table} SET {', '.join(set_clauses)} FROM \"{tmp_name}\" tmp "
+            f"WHERE {join_pred}"
+            + (f' AND {table}."version" = tmp.expected_version' if guard and version_col is not None else "")
+        )
+        cur = _execute_pg(conn, sql, set_values)
+        affected = cur.rowcount if cur.rowcount is not None and cur.rowcount >= 0 else 0
+
+        # race guard — a concurrent commit slipped between the pre-check and
+        # the UPDATE: all-or-nothing, roll back typed rather than persist partial.
+        if guard and affected < len(matches):
+            raise OptimisticLockErrorDal(
+                f"deleteMany: {len(matches) - affected} row(s) changed concurrently during the bulk operation on "
+                f"{meta.entity_class} — rolled back."
+            )
+
+        # 4. audit records atomically — delta = old→new on the stamped fields,
+        #    matching the single-record SOFT_DELETE delta behavior.
+        if audit_enabled and tmp_old_name and affected > 0:
+            has_id = meta.col("id") is not None
+            delta_cols = [c for c in meta.columns if c.role not in ("created_at", "created_by")]
+            q = chr(34)
+            delta_expr = ("," + chr(10) + "          ").join(
+                f"'{c.name}', CASE WHEN o.{q}{c.name}{q} IS DISTINCT FROM u.{q}{c.name}{q} "
+                f"THEN jsonb_build_object('old', o.{q}{c.name}{q}, 'new', u.{q}{c.name}{q}) END"
+                for c in delta_cols
+            )
+            join_uo = _bulk_join_predicate("u", "o", match_cols)
+            nl = chr(10)
+            audit_sql = (
+                f'INSERT INTO "{meta.schema}"."{meta.table}_audit" ({"entity_id, " if has_id else ""}entity_uuid, action, changed_at, changed_by, version, delta){nl}'
+                + f"          SELECT {'u.' + q + 'id' + q + ', ' if has_id else ''}u.uuid, 'SOFT_DELETE', clock_timestamp(), $1, u.{q}version{q},{nl}"
+                + f"            jsonb_strip_nulls(jsonb_build_object({nl}"
+                + f"              {delta_expr}{nl}"
+                + f"            )){nl}"
+                + f"          FROM {table} u{nl}"
+                + f"          INNER JOIN {q}{tmp_old_name}{q} o ON {join_uo}"
+            )
+            _execute_pg(conn, audit_sql, [actor])
+
+        tx.commit()
+        return {"received": len(matches), "affected": affected}
+    except Exception:
+        tx.abort()
+        raise
+
+
 def obliviate_rows(conn, targets, *, actor: str):
     """Oblivion primitive (piece 9 ratified — crypto-shredding), mirror of the
     reference `Repository.obliviateRows` (repository.ts:673): the platform

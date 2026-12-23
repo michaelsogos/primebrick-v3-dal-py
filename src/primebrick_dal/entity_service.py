@@ -33,6 +33,7 @@ from .executor import (
     NotFoundErrorDal,
     execute_add,
     execute_delete,
+    execute_delete_many,
     execute_find,
     execute_find_by_uuid,
     execute_restore,
@@ -40,6 +41,7 @@ from .executor import (
     obliviate_rows as _executor_obliviate_rows,
     write_meta_from_decl,
 )
+from .types_uuid import new_uuid_v7
 from .query_plane import (
     TEXTLIKE_PG_TYPES,
     build_select,
@@ -926,7 +928,7 @@ class EntityService:
         meta_order += [c.name for c in self._write_meta.columns if c.role == "id"]
         return {k: row[k] for k in meta_order if k in row}
 
-    def _emit_write_event(self, *, action, uuid_value, actor, before, after, delta, version=None):
+    def _emit_write_event(self, *, action, uuid_value, actor, before, after, delta, version=None, entities=None):
         """The emission gates + dispatch — mirror of emitEntityEvent:
         audit-trail entities never emit (internal bookkeeping, not domain
         writes); with neither buffer nor port the write is eventless by
@@ -946,6 +948,7 @@ class EntityService:
             before=before,
             after=after,
             delta=delta,
+            entities=entities,
         )
         if self._event_buffer is not None:
             self._event_buffer.append(draft)
@@ -1027,6 +1030,42 @@ class EntityService:
                 action="update", uuid_value=str(t["uuid"]), actor=resolved,
                 before=None, after=None, delta=None,
             )
+
+    def bulk_delete(self, items, reasons=None, *, actor=None, timeout_ms=None):
+        """Bulk soft-delete — mirror of the reference service hardDeleteMany/
+        bulkDelete layering: the executor performs the atomic temp-table
+        operation (all-or-nothing, version-guarded, audited); this layer adds
+        the third act the executor does not carry — one THIN `bulk_delete`
+        event per resolved uuid (before/after/delta null by contract — the
+        temp-table scripts have no RETURNING), every member riding the shared
+        `entities` correlation: `batch` (one uuid v7 per operation) +
+        `uuids` (the batch's full outcome), so per-uuid trigger bindings keep
+        working inside a bulk write and consumers may collapse the group.
+        Inside service.transaction the drafts buffer and drain post-COMMIT —
+        a rolled-back batch never propagates.
+
+        items: [{uuid, version}, ...] — the parsed wire items list (the
+        router's parse_bulk_items validates shape/cap before this layer);
+        reasons are validated by the executor's reason vocabulary exactly
+        like single-row delete. Returns {"received", "affected"} — the
+        reference BulkResult.
+        """
+        items = list(items or [])
+        if len(items) == 0:
+            return {"received": 0, "affected": 0}
+        with self._write_lock:
+            resolved = self._resolve_actor(actor)
+            result = execute_delete_many(self.conn, self._write_meta, items, resolved, timeout_ms=timeout_ms)
+            uuids = [str(it["uuid"]) for it in items if it.get("uuid")]
+            if result["affected"] > 0 and uuids:
+                entities = {"batch": new_uuid_v7(), "uuids": uuids}
+                for uuid_value in uuids:
+                    self._emit_write_event(
+                        action="bulk_delete", uuid_value=uuid_value, actor=resolved,
+                        before=None, after=None, delta=None,
+                        entities=entities,
+                    )
+            return result
 
     # ── transaction boundary (W-EV.1) — mirror of svc.transaction ──────────
 
