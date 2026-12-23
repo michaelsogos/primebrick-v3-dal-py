@@ -47,6 +47,17 @@ class ValidationErrorDal(Exception):
     code = "VALIDATION"
 
 
+class ReasonOrphaningErrorDal(ValidationErrorDal):
+    """The write-path orphaning-prevention refusal (W-RSN.2) — mirror of the
+    reference ReasonOrphaningError: deleting vocabulary rows would orphan an
+    ACTIVE reason-graph path (the batch removes the last active reason the
+    path can answer with). Extends ValidationError exactly like the
+    reference — an orphaning write IS a validation failure, refused before
+    any row lands; the stable ERR14 code is what the wire/FE branches on."""
+    js_name = "ReasonOrphaningError"
+    code = "ERR14"
+
+
 class MissingVersionErrorDal(Exception):
     js_name = "MissingVersionError"
     code = "ERR02"
@@ -90,12 +101,16 @@ class WriteEntityMeta:
     """Declaration-order column inventory with audit roles — the python
     mirror of the reference persistence meta for the write path."""
 
-    def __init__(self, entity_class, table, schema, columns, domain_order, audit_trail=True):
+    def __init__(self, entity_class, table, schema, columns, domain_order, audit_trail=True, reason_vocabulary_of=None):
         self.entity_class = entity_class
         self.table = table
         self.schema = schema
         self.columns = list(columns)  # declaration order, WriteColumn
         self.domain_order = list(domain_order)  # writable field names, declaration order
+        # reason-vocabulary binding fact (W-RSN.2) — propagated from the decl:
+        # when set THIS entity is the L2 vocabulary of the (owner_table,
+        # parent_field) binding; evaluate_reason_anti_orphan guards its rows.
+        self.reason_vocabulary_of = reason_vocabulary_of
         # trail-write gate (W2.2) — mirror of the reference @AuditTrail()
         # gating: entities may be audit-columned without a trail table.
         # Default True preserves the direct-construction fixtures (the
@@ -187,6 +202,7 @@ def write_meta_from_decl(decl):
         columns,
         [c.name for c in decl.domain_columns if c.name not in handles],
         audit_trail=getattr(decl, "audit_trail", False),
+        reason_vocabulary_of=getattr(decl, "reason_vocabulary_of", None),
     )
 
 
@@ -221,6 +237,17 @@ def bigint_to_number(val):
     if isinstance(val, dict):
         return {k: bigint_to_number(v) for k, v in val.items()}
     return val
+
+
+def _adapt_write_param(col, value):
+    """Driver adaptation of a domain write value (W-RSN.2): psycopg never
+    adapts bare dict/list — json/jsonb-typed columns wrap in Jsonb exactly
+    like the reference pg driver's native object adaptation. Byte-neutral
+    for every non-json column: the SQL text is untouched, only the param
+    binding changes shape, and only where the column IS json-typed."""
+    if value is not None and isinstance(value, (dict, list)) and col is not None and col.pg_type in ("jsonb", "json"):
+        return Jsonb(value)
+    return value
 
 
 def _json_eq(a, b) -> bool:
@@ -392,7 +419,7 @@ def execute_add(conn, meta: WriteEntityMeta, payload: dict, actor: str, *, fle_c
         if col is None:
             raise ValidationErrorDal(f"add: unknown column/property {k}")
         cols_sql.append(f'"{col.name}"')
-        vals.append(payload[k])
+        vals.append(_adapt_write_param(col, payload[k]))
         params.append(f"${len(vals)}")
         attempted[k] = f"${len(vals)}"
 
@@ -605,7 +632,7 @@ def execute_update(conn, meta: WriteEntityMeta, payload: dict, actor: str, *, fl
     slots = {}
     for k in user_fields:
         slots[k] = len(vals) + 1
-        vals.append(remaining[k])
+        vals.append(_adapt_write_param(meta.by_name(k), remaining[k]))
     key_ix = len(vals) + 1
     vals.append(uuid_value)
     ver_ix = len(vals) + 1
@@ -1568,7 +1595,7 @@ def execute_update_many(conn, meta: WriteEntityMeta, rows: list, actor: str, *, 
                             values.append(actor)
                             params.append(f"${len(values)}")
                         else:
-                            values.append(rec.get(k))
+                            values.append(_adapt_write_param(meta.by_name(k), rec.get(k)))
                             params.append(f"${len(values)}")
                     if guard:
                         values.append(versions[start + bi])
