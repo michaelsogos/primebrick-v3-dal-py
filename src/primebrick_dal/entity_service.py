@@ -32,6 +32,7 @@ from .errors import PageOutOfRangeError, PageSizeExceededError, ValidationError
 from .executor import (
     NotFoundErrorDal,
     execute_add,
+    execute_add_many,
     execute_delete,
     execute_delete_many,
     execute_find,
@@ -1305,6 +1306,41 @@ class EntityService:
                 before=before, after=None, delta=delta,
             )
             return self._dto_row(row)
+
+    def bulk_create(self, rows, *, actor=None, timeout_ms=None):
+        """Bulk insert — the internal addMany plane (repository.ts:4623-4905).
+        Never a wire action — the reference entity-service carries no
+        bulkCreate at all; this method is the python-shaped access for
+        platform-internal callers (config batch writes, ingestion, seeds).
+
+        The executor performs the atomic temp-table insert (conflict-
+        detected ERR04/ERR05 pre-write, audit-stamped, FLE-split in-tx);
+        rows omitting uuid receive one app-side inside the executor — the
+        divergence-fix that makes the thin  events cover EVERY
+        inserted row (never-silent is unconditional; the reference goes
+        silent on uuid-less rows — cross-lane note in DECISIONS). The input
+        row dicts carry their resolved uuid after the call by construction.
+
+        Returns {"received", "affected"} — the reference BulkResult."""
+        rows = list(rows or [])
+        if len(rows) == 0:
+            return {"received": 0, "affected": 0}
+        with self._write_lock:
+            resolved = self._resolve_actor(actor)
+            result = execute_add_many(
+                self.conn, self._write_meta, rows, resolved,
+                fle_custody=self._fle_custody, timeout_ms=timeout_ms,
+            )
+            uuids = [str(r["uuid"]) for r in rows if isinstance(r, dict) and r.get("uuid")]
+            if result["affected"] > 0 and uuids:
+                entities = {"batch": new_uuid_v7(), "uuids": uuids}
+                for uuid_value in uuids:
+                    self._emit_write_event(
+                        action="bulk_create", uuid_value=uuid_value, actor=resolved,
+                        before=None, after=None, delta=None,
+                        entities=entities,
+                    )
+            return result
 
     def bulk_purge(self, items, *, actor=None, timeout_ms=None):
         """Bulk PHYSICAL delete — mirror of the reference bulkPurge
