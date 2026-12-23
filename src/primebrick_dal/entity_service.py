@@ -39,6 +39,7 @@ from .executor import (
     execute_restore,
     execute_restore_many,
     execute_update,
+    execute_update_many,
     obliviate_rows as _executor_obliviate_rows,
     write_meta_from_decl,
 )
@@ -1087,6 +1088,38 @@ class EntityService:
                 for uuid_value in uuids:
                     self._emit_write_event(
                         action="bulk_restore", uuid_value=uuid_value, actor=resolved,
+                        before=None, after=None, delta=None,
+                        entities=entities,
+                    )
+            return result
+
+    def bulk_update(self, items, *, actor=None, timeout_ms=None):
+        """Bulk update — the shared-edit operation: the executor performs
+        the atomic temp-table machine with the FLE interception inside the
+        same transaction (secured values reseal per-row into the ext table);
+        this layer emits one THIN `bulk_update` event per resolved uuid
+        riding the shared `entities` correlation — consumers re-read, the
+        RAM index self-heals through the W-EV.2 dispatch. Returns the
+        reference BulkResult {"received", "affected"}.
+
+        items: the merged per-row dicts the router builds ({uuid, version,
+        ...set}) — uniform shape by wire construction.
+        """
+        items = list(items or [])
+        if len(items) == 0:
+            return {"received": 0, "affected": 0}
+        with self._write_lock:
+            resolved = self._resolve_actor(actor)
+            result = execute_update_many(
+                self.conn, self._write_meta, items, resolved,
+                fle_custody=self._fle_custody, timeout_ms=timeout_ms,
+            )
+            uuids = [str(it["uuid"]) for it in items if it.get("uuid")]
+            if result["received"] > 0 and uuids:
+                entities = {"batch": new_uuid_v7(), "uuids": uuids}
+                for uuid_value in uuids:
+                    self._emit_write_event(
+                        action="bulk_update", uuid_value=uuid_value, actor=resolved,
                         before=None, after=None, delta=None,
                         entities=entities,
                     )
