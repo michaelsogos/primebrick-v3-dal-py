@@ -37,6 +37,7 @@ from .executor import (
     execute_find,
     execute_find_by_uuid,
     execute_restore,
+    ReasonOrphaningErrorDal,
     execute_restore_many,
     execute_update,
     execute_update_many,
@@ -57,6 +58,65 @@ from .query_plane import (
 )
 
 PAGE_SIZE_MAX = 250
+
+
+def evaluate_reason_anti_orphan(conn, meta, departing_uuids) -> None:
+    """The write-path orphaning-prevention of @ReasonOf vocabularies
+    (W-RSN.2) — mirror of the reference evaluateReasonAntiOrphan
+    (entity-service.ts:569-620). Runs BEFORE any delete of rows of a
+    vocabulary companion: for every ACTIVE graph path of the binding,
+    computes the residual active set the write would leave behind — a path
+    falling from non-empty to zero active reasons blocks the write with
+    ReasonOrphaningErrorDal (ERR14), atomically, before any row lands.
+    Legitimate deletions pass through: subset members with surviving active
+    siblings, partial vocabulary pruning, rows referenced only by inactive
+    paths. Unknown value kinds are configuration drift — they neither
+    protect nor block (D7).
+
+    Reads are active-only by construction (deleted_at IS NULL — the mirror
+    of the reference auto-exclusion): rows already inactive never mattered,
+    so double-delete cases fall out naturally."""
+    binding = getattr(meta, "reason_vocabulary_of", None)
+    departing = {str(u) for u in (departing_uuids or [])}
+    if not binding or not departing:
+        return
+    owner_table, parent_field = binding
+    vocab_table = f"{owner_table}_{parent_field}_reasons"
+    graph_table = f"{owner_table}_{parent_field}_reason_graphs"
+    schema = meta.schema
+
+    vocab_rows = conn.execute(
+        f'SELECT "uuid" FROM "{schema}"."{vocab_table}" WHERE "deleted_at" IS NULL'
+    ).fetchall()
+    graph_rows = conn.execute(
+        f'SELECT "value" FROM "{schema}"."{graph_table}" WHERE "deleted_at" IS NULL'
+    ).fetchall()
+
+    active_before = {str(r[0]) for r in vocab_rows}
+    residual = active_before - departing
+
+    for row in graph_rows:
+        value = row[0]
+        if not isinstance(value, dict):
+            continue
+        orphaned = False
+        kind = value.get("kind")
+        if kind == "fixed" and isinstance(value.get("reason"), str):
+            reason = value["reason"]
+            orphaned = reason in active_before and reason not in residual
+        elif kind == "subset" and isinstance(value.get("reasons"), list):
+            members = [u for u in value["reasons"] if isinstance(u, str)]
+            before_n = sum(1 for u in members if u in active_before)
+            after_n = sum(1 for u in members if u in residual)
+            orphaned = before_n > 0 and after_n == 0
+        elif kind == "all":
+            orphaned = len(active_before) > 0 and len(residual) == 0
+        if orphaned:
+            raise ReasonOrphaningErrorDal(
+                f"{meta.table}: the deletion would orphan an active reason-graph path — "
+                "the batch removes the last active reason the path can answer with. "
+                "Remove the path first, or keep one active reason: the write is refused, nothing was deleted"
+            )
 
 
 def evaluate_reason_mandates(conn, meta, destination: str, reasons: dict | None) -> dict:
@@ -1078,6 +1138,7 @@ class EntityService:
         with self._write_lock:
             resolved = self._resolve_actor(actor)
             before = self._fetch_full_row(uuid)
+            evaluate_reason_anti_orphan(self.conn, self._write_meta, [uuid])
             reasons = evaluate_reason_mandates(self.conn, self._write_meta, "delete", reasons)
             payload = {"uuid": uuid, "version": version, "reasons": reasons}
             row = execute_delete(self.conn, self._write_meta, payload, resolved)
@@ -1145,6 +1206,7 @@ class EntityService:
             return {"received": 0, "affected": 0}
         with self._write_lock:
             resolved = self._resolve_actor(actor)
+            evaluate_reason_anti_orphan(self.conn, self._write_meta, [it.get("uuid") for it in items if isinstance(it, dict)])
             reasons = evaluate_reason_mandates(self.conn, self._write_meta, "delete", reasons)
             result = execute_delete_many(self.conn, self._write_meta, items, resolved, timeout_ms=timeout_ms, reasons=reasons)
             uuids = [str(it["uuid"]) for it in items if it.get("uuid")]

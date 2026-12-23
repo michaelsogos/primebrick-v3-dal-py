@@ -129,6 +129,12 @@ class EntityDecl:
     # @Calculated expressions — SQL-projected, NEVER physical columns:
     # the columns inventory never carries them; they project at read time.
     calculated: object = None       # dict {field_name: sql_expression} — None/empty means no calculated fields
+    # reason-vocabulary binding fact (W-RSN.2) — mirror of the reference
+    # markReasonVocabulary: when set, THIS entity IS the L2 vocabulary
+    # companion of the named (owner_table, parent_field) binding, and the
+    # write path guards its rows against orphaning an active graph path
+    # (evaluate_reason_anti_orphan, ERR14). None for every ordinary entity.
+    reason_vocabulary_of: object = None   # tuple (owner_table, parent_field) or None
 
     @property
     def key_column(self) -> Column:
