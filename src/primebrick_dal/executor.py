@@ -1191,6 +1191,171 @@ def execute_delete_many(conn, meta: WriteEntityMeta, matches: list, actor: str, 
         raise
 
 
+def execute_restore_many(conn, meta: WriteEntityMeta, matches: list, actor: str, *, timeout_ms=None) -> dict:
+    """Bulk restore — byte-faithful port of the reference restoreMany.
+
+    The undelete twin of execute_delete_many: same atomic temp-table
+    discipline, the SET clause CLEARS the deletable stamps (deleted_at/
+    deleted_by to NULL), re-stamps the audit columns and increments the
+    version; the audit rows carry the RESTORE action. The reference applies
+    the update to every matched row regardless of its current deletion
+    state — restoring a live row re-stamps it (version+1, audit row) and
+    that IS the contract, mirrored verbatim.
+
+    matches: list of {uuid, version} — strict version guard on auditable
+    entities exactly like the delete twin. Returns {"received", "affected"}.
+    """
+    if len(matches) == 0:
+        return {"received": 0, "affected": 0}
+
+    uuid_col = meta.col("uuid")
+    if uuid_col is None:
+        raise ValidationErrorDal(f"restoreMany: entity {meta.entity_class} has no uuid column — bulk identity cannot resolve")
+    present = [m.get("uuid") is not None for m in matches]
+    if not all(present):
+        ix = present.index(False)
+        raise MatchSelectorErrorDal(
+            f"restoreMany on {meta.entity_class}: 'uuid' is required in every item"
+            f" — missing at index {ix}"
+        )
+    match_cols = ["uuid"]
+
+    is_deletable = meta.col("deleted_at") is not None or meta.col("deleted_by") is not None
+    if not is_deletable:
+        raise ValidationErrorDal(f"Entity {meta.entity_class} has no @DeletableField — cannot restore")
+
+    deleted_at_col = meta.col("deleted_at")
+    deleted_by_col = meta.col("deleted_by")
+    updated_at_col = meta.col("updated_at")
+    updated_by_col = meta.col("updated_by")
+    version_col = meta.col("version")
+    auditable = version_col is not None
+
+    versions = [None] * len(matches)
+    guard = version_col is not None
+    if guard:
+        missing = []
+        for i, rec in enumerate(matches):
+            v = rec.get("version")
+            if v is None:
+                missing.append({"index": i, "input": rec.get("uuid")})
+            else:
+                versions[i] = int(v)
+        if missing:
+            raise MissingVersionErrorDal(
+                f"restoreMany: {len(missing)} of {len(matches)} rows are missing 'version' — bulk restoreMany on auditable "
+                f"{meta.entity_class} is all-or-nothing and requires the caller-observed version per row."
+            )
+
+    table = meta.qualified
+    tmp_name = f"tmp_restore_{meta.table}_{_bulk_hex16()}"
+    tmp_old_name = None
+
+    tx = _BulkTx(conn, timeout_ms)
+    tx.__enter__()
+    try:
+        tmp_sel_cols = ["NULL::bigint AS row_ix", '"uuid"'] + (["NULL::integer AS expected_version"] if guard else [])
+        _execute_pg(
+            conn,
+            f'CREATE TEMP TABLE "{tmp_name}" ON COMMIT DROP AS SELECT {", ".join(tmp_sel_cols)} FROM {table} WHERE false',
+            [],
+        )
+
+        batch_sz = _bulk_auto_batch_size(len(match_cols) + 1 + (1 if guard else 0))
+        for start in range(0, len(matches), batch_sz):
+            batch = matches[start : start + batch_sz]
+            values = []
+            tuples = []
+            for bi, rec in enumerate(batch):
+                values.append(start + bi)
+                ph = [f"${len(values)}"]
+                values.append(str(rec["uuid"]))
+                ph.append(f"${len(values)}")
+                if guard:
+                    values.append(versions[start + bi])
+                    ph.append(f"${len(values)}")
+                tuples.append("(" + ", ".join(ph) + ")")
+            cols = "row_ix, uuid" + (", expected_version" if guard else "")
+            _execute_pg(conn, f'INSERT INTO "{tmp_name}" ({cols}) VALUES {", ".join(tuples)}', values)
+            tx.assert_alive("restoreMany")
+
+        # SET clause — the undelete inversion: CLEAR the deletable stamps,
+        # re-stamp the audit columns, increment the version.
+        set_clauses = []
+        set_values = []
+        if deleted_at_col is not None:
+            set_clauses.append('"deleted_at" = NULL')
+        if deleted_by_col is not None:
+            set_clauses.append('"deleted_by" = NULL')
+        if updated_at_col is not None and auditable and actor is not None:
+            set_clauses.append('"updated_at" = clock_timestamp()')
+        if updated_by_col is not None and auditable and actor is not None:
+            set_values.append(actor)
+            set_clauses.append(f'"updated_by" = ${len(set_values)}')
+        if version_col is not None and auditable:
+            set_clauses.append(f'"version" = {table}."version" + 1')
+
+        audit_enabled = bool(getattr(meta, "audit_trail", True) and auditable and actor is not None)
+        if audit_enabled:
+            tmp_old_name = f"tmp_old_{meta.table}_{_bulk_hex16()}"
+            join_pred = _bulk_join_predicate("t", "tmp", match_cols)
+            _execute_pg(
+                conn,
+                f'CREATE TEMP TABLE "{tmp_old_name}" ON COMMIT DROP AS SELECT t.* FROM {table} t '
+                f'INNER JOIN "{tmp_name}" tmp ON {join_pred}',
+                [],
+            )
+
+        _execute_pg(conn, _bulk_ambiguous_sql(meta, match_cols, tmp_name, "restoreMany"), [])
+
+        if guard:
+            _execute_pg(conn, _bulk_stale_diagnose_sql(meta, match_cols, tmp_name, "version", "restoreMany"), [])
+            tx.assert_alive("restoreMany")
+
+        join_pred = _bulk_join_predicate(table, "tmp", match_cols)
+        sql = (
+            f'UPDATE {table} SET {", ".join(set_clauses)} FROM "{tmp_name}" tmp '
+            f"WHERE {join_pred}"
+            + (f' AND {table}."version" = tmp.expected_version' if guard and version_col is not None else "")
+        )
+        cur = _execute_pg(conn, sql, set_values)
+        affected = cur.rowcount if cur.rowcount is not None and cur.rowcount >= 0 else 0
+
+        if guard and affected < len(matches):
+            raise OptimisticLockErrorDal(
+                f"restoreMany: {len(matches) - affected} row(s) changed concurrently during the bulk operation on "
+                f"{meta.entity_class} — rolled back."
+            )
+
+        if audit_enabled and tmp_old_name and affected > 0:
+            has_id = meta.col("id") is not None
+            delta_cols = [c for c in meta.columns if c.role not in ("created_at", "created_by")]
+            q = chr(34)
+            delta_expr = ("," + chr(10) + "          ").join(
+                f"'{c.name}', CASE WHEN o.{q}{c.name}{q} IS DISTINCT FROM u.{q}{c.name}{q} "
+                f"THEN jsonb_build_object('old', o.{q}{c.name}{q}, 'new', u.{q}{c.name}{q}) END"
+                for c in delta_cols
+            )
+            join_uo = _bulk_join_predicate("u", "o", match_cols)
+            nl = chr(10)
+            audit_sql = (
+                f'INSERT INTO "{meta.schema}"."{meta.table}_audit" ({"entity_id, " if has_id else ""}entity_uuid, action, changed_at, changed_by, version, delta){nl}'
+                + f"          SELECT {'u.' + q + 'id' + q + ', ' if has_id else ''}u.uuid, 'RESTORE', clock_timestamp(), $1, u.{q}version{q},{nl}"
+                + f"            jsonb_strip_nulls(jsonb_build_object({nl}"
+                + f"              {delta_expr}{nl}"
+                + f"            )){nl}"
+                + f"          FROM {table} u{nl}"
+                + f"          INNER JOIN {q}{tmp_old_name}{q} o ON {join_uo}"
+            )
+            _execute_pg(conn, audit_sql, [actor])
+
+        tx.commit()
+        return {"received": len(matches), "affected": affected}
+    except Exception:
+        tx.abort()
+        raise
+
+
 def obliviate_rows(conn, targets, *, actor: str):
     """Oblivion primitive (piece 9 ratified — crypto-shredding), mirror of the
     reference `Repository.obliviateRows` (repository.ts:673): the platform

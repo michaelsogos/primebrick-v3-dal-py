@@ -37,6 +37,7 @@ from .executor import (
     execute_find,
     execute_find_by_uuid,
     execute_restore,
+    execute_restore_many,
     execute_update,
     obliviate_rows as _executor_obliviate_rows,
     write_meta_from_decl,
@@ -1062,6 +1063,30 @@ class EntityService:
                 for uuid_value in uuids:
                     self._emit_write_event(
                         action="bulk_delete", uuid_value=uuid_value, actor=resolved,
+                        before=None, after=None, delta=None,
+                        entities=entities,
+                    )
+            return result
+
+    def bulk_restore(self, items, reasons=None, *, actor=None, timeout_ms=None):
+        """Bulk restore — the undelete twin of bulk_delete: the executor
+        performs the atomic temp-table operation; this layer emits one THIN
+        `bulk_restore` event per resolved uuid riding the shared `entities`
+        correlation, exactly like the delete twin. Returns the reference
+        BulkResult {"received", "affected"}.
+        """
+        items = list(items or [])
+        if len(items) == 0:
+            return {"received": 0, "affected": 0}
+        with self._write_lock:
+            resolved = self._resolve_actor(actor)
+            result = execute_restore_many(self.conn, self._write_meta, items, resolved, timeout_ms=timeout_ms)
+            uuids = [str(it["uuid"]) for it in items if it.get("uuid")]
+            if result["affected"] > 0 and uuids:
+                entities = {"batch": new_uuid_v7(), "uuids": uuids}
+                for uuid_value in uuids:
+                    self._emit_write_event(
+                        action="bulk_restore", uuid_value=uuid_value, actor=resolved,
                         before=None, after=None, delta=None,
                         entities=entities,
                     )
