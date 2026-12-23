@@ -36,6 +36,8 @@ from .executor import (
     execute_delete_many,
     execute_find,
     execute_find_by_uuid,
+    execute_hard_delete,
+    execute_hard_delete_many,
     execute_restore,
     ReasonOrphaningErrorDal,
     execute_restore_many,
@@ -1272,6 +1274,63 @@ class EntityService:
                 for uuid_value in uuids:
                     self._emit_write_event(
                         action="bulk_update", uuid_value=uuid_value, actor=resolved,
+                        before=None, after=None, delta=None,
+                        entities=entities,
+                    )
+            return result
+
+    # ── purge plane (W-PURGE.1) — PHYSICAL deletion, internal callers ──────
+    # Never wire-exposed for test_item — the reference declares no purge
+    # permission for it (entities-route.ts:52-57) and the python pilot
+    # conforms exactly. The plane serves platform-internal batch work
+    # (retention sweeps, config batch writes — entity-service.ts:347-352).
+
+    def purge(self, uuid, version, *, actor=None):
+        """Physical single-row delete — mirror of the reference service purge
+        (entity-service.ts:1884-1895): the anti-orphan evaluation runs BEFORE
+        the write exactly like delete (purging a vocabulary row an active
+        graph path answers with is refused ERR14 — the W-RSN.2 ledgered
+        frontier closes here); the executor performs the guarded physical
+        DELETE with the FLE shred in the same atomic statement; this layer
+        emits the thin `purge` event with the pre-write snapshot diffed
+        old→null, exactly like the reference event shape."""
+        with self._write_lock:
+            resolved = self._resolve_actor(actor)
+            before = self._fetch_full_row(uuid)
+            evaluate_reason_anti_orphan(self.conn, self._write_meta, [uuid])
+            row = execute_hard_delete(self.conn, self._write_meta, {"uuid": uuid, "version": version}, resolved)
+            delta = {k: {"old": v, "new": None} for k, v in (before or {}).items()} or None
+            self._emit_write_event(
+                action="purge", uuid_value=uuid, actor=resolved,
+                before=before, after=None, delta=delta,
+            )
+            return self._dto_row(row)
+
+    def bulk_purge(self, items, *, actor=None, timeout_ms=None):
+        """Bulk PHYSICAL delete — mirror of the reference bulkPurge
+        (entity-service.ts:1974-1987): anti-orphan over every departing uuid
+        BEFORE the write; the executor performs the atomic temp-table
+        physical delete (all-or-nothing, version-guarded, audited, keys
+        shredded in-tx — the reference-gap fix); this layer emits one THIN
+        `bulk_purge` event per resolved uuid riding the shared `entities`
+        correlation exactly like the soft twins. Returns {"received",
+        "affected"} — the reference BulkResult.
+
+        items: [{uuid, version}, ...] — strict version per row on auditable
+        entities exactly like every bulk machine."""
+        items = list(items or [])
+        if len(items) == 0:
+            return {"received": 0, "affected": 0}
+        with self._write_lock:
+            resolved = self._resolve_actor(actor)
+            evaluate_reason_anti_orphan(self.conn, self._write_meta, [it.get("uuid") for it in items if isinstance(it, dict)])
+            result = execute_hard_delete_many(self.conn, self._write_meta, items, resolved, timeout_ms=timeout_ms)
+            uuids = [str(it["uuid"]) for it in items if it.get("uuid")]
+            if result["affected"] > 0 and uuids:
+                entities = {"batch": new_uuid_v7(), "uuids": uuids}
+                for uuid_value in uuids:
+                    self._emit_write_event(
+                        action="bulk_purge", uuid_value=uuid_value, actor=resolved,
                         before=None, after=None, delta=None,
                         entities=entities,
                     )
