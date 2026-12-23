@@ -1928,6 +1928,256 @@ def _select_rows(conn, meta: WriteEntityMeta, *, filters=None, sorting=None, del
     return rows
 
 
+# ─── purge plane (W-PURGE.1) — PHYSICAL deletion, internal callers only ──────
+# Mirror of the reference hardDelete/hardDeleteMany (repository.ts:4242-4360,
+# 5305-5460). Never wire-exposed for test_item — the reference declares no
+# purge permission for it and the python pilot conforms exactly. The plane
+# serves platform-internal callers (retention sweeps, config batch writes).
+
+
+def execute_hard_delete(conn, meta: WriteEntityMeta, payload: dict, actor: str) -> dict:
+    """Physical single-row delete — mirror of the reference hardDelete:
+    guard CTE against multi-match, optimistic version guard with typed
+    zero-row disambiguation, audit HARD_DELETE delta (every column
+    old→null), and the FLE shred CTE — purging a secured record destroys
+    its key in the SAME atomic statement, so a purge can never leave a
+    decryptable orphan behind (piece 9 ratified; data-modifying CTEs share
+    one snapshot and commit together by construction)."""
+    expected_version = _extract_version(meta, payload)
+    uuid_value = payload.get("uuid")
+
+    old = _preselect(conn, meta, uuid_value)
+
+    # secured columns never ride the base table — the RETURNING projection
+    # is base truth only, exactly like every other write machine.
+    returning_cols = [c.name for c in meta.columns if not getattr(c, "field_secured", False)]
+    returning = ", ".join(f'"{n}"' for n in returning_cols)
+
+    version_col = meta.col("version")
+    vals = [uuid_value]
+    version_guard_sql = ""
+    if expected_version is not None and version_col is not None:
+        vals.append(expected_version)
+        version_guard_sql = f' AND "version" = ${len(vals)}'
+
+    has_secured = any(getattr(c, "field_secured", False) for c in meta.columns)
+    shred_cte = ""
+    if has_secured:
+        shred_cte = (
+            ",\nfle_shred AS (\n"
+            f'  UPDATE "{meta.schema}"."crypto_keys" SET wrapped_dek = NULL, destroyed_at = now()\n'
+            '  WHERE subject_id IN (SELECT "uuid"::text FROM w) AND destroyed_at IS NULL\n'
+            ")"
+        )
+
+    sql = (
+        "WITH matched AS (\n"
+        f'  SELECT * FROM {meta.qualified} WHERE "uuid" = $1\n'
+        "),\n"
+        "guard AS (\n"
+        "  SELECT public.pg_raise(\n"
+        "    'ERR10',\n"
+        "    'hardDelete: identity match resolved to multiple rows',\n"
+        "    jsonb_build_object(\n"
+        f"      'table', '\"{meta.schema}\".\"{meta.table}\"',\n"
+        "      'match', jsonb_build_object('uuid', $1::text)\n"
+        "    )::text\n"
+        "  ) AS _raised\n"
+        "  WHERE (SELECT count(*) FROM matched) > 1\n"
+        "),\n"
+        "w AS (\n"
+        f'  DELETE FROM {meta.qualified} WHERE "uuid" = $1{version_guard_sql}\n'
+        "    AND NOT EXISTS (SELECT 1 FROM guard)\n"
+        f"  RETURNING {returning}\n"
+        f"){shred_cte}\n"
+        "SELECT * FROM w"
+    )
+
+    cur = _execute_pg(conn, sql, vals)
+    rows = cur.fetchall()
+    if not rows:
+        _disambiguate_zero_rows(conn, meta, {"uuid": uuid_value}, expected_version, "version")
+    raw = _row_to_dict(cur, rows[0])
+
+    # audit — mirror of the reference single-record HARD_DELETE semantics:
+    # every column of the pre-delete snapshot surfaces old→null. Gated on
+    # the trail exactly like write_audit_row: audit-columned entities
+    # without a trail table stamp nothing.
+    if old:
+        delta = {}
+        for key, val in old.items():
+            delta[key] = {"old": val, "new": None}
+        write_audit_row(
+            conn, meta,
+            entity_id=old.get("id"),
+            entity_uuid=str(old.get("uuid") or ""),
+            action="HARD_DELETE",
+            changed_by=actor,
+            version=old.get("version", 1),
+            delta=delta,
+        )
+    return shape_result(meta, raw)
+
+
+def execute_hard_delete_many(conn, meta: WriteEntityMeta, matches: list, actor: str, *, timeout_ms=None) -> dict:
+    """Bulk PHYSICAL delete — mirror of the reference hardDeleteMany: same
+    TEMP TABLE strategy as deleteMany but emits DELETE FROM … USING tmp
+    instead of the soft-delete UPDATE. All-or-nothing: ambiguity/version
+    races roll back typed before any write.
+
+    REFERENCE-GAP FIX (ledgered in the lane plan): the reference bulk body
+    carries NO fle shred (single-only, repository.ts:4303-4315) — a bulk
+    purge of secured rows would leave decryptable orphans, violating the
+    ratified piece-9 invariant. This port shreds the keys of every matched
+    subject inside the same transaction, always."""
+    if len(matches) == 0:
+        return {"received": 0, "affected": 0}
+
+    uuid_col = meta.col("uuid")
+    if uuid_col is None:
+        raise ValidationErrorDal(f"hardDeleteMany: entity {meta.entity_class} has no uuid column — bulk identity cannot resolve")
+    present = [m.get("uuid") is not None for m in matches]
+    if not all(present):
+        ix = present.index(False)
+        raise MatchSelectorErrorDal(
+            f"hardDeleteMany on {meta.entity_class}: 'uuid' is required in every item"
+            f" — missing at index {ix}"
+        )
+    match_cols = ["uuid"]
+
+    version_col = meta.col("version")
+    auditable = version_col is not None
+
+    versions = [None] * len(matches)
+    guard = version_col is not None
+    if guard:
+        missing = []
+        for i, rec in enumerate(matches):
+            v = rec.get("version")
+            if v is None:
+                missing.append({"index": i, "input": rec.get("uuid")})
+            else:
+                versions[i] = int(v)
+        if missing:
+            raise MissingVersionErrorDal(
+                f"hardDeleteMany: {len(missing)} of {len(matches)} rows are missing 'version' — bulk hardDeleteMany on auditable "
+                f"{meta.entity_class} is all-or-nothing and requires the caller-observed version per row."
+            )
+
+    table = meta.qualified
+    tmp_name = f"tmp_hdel_{meta.table}_{_bulk_hex16()}"
+    tmp_old_name = None
+
+    tx = _BulkTx(conn, timeout_ms)
+    tx.__enter__()
+    try:
+        # 1. temp table: row_ix + identity columns (+ expected_version) — the
+        #    byte-identical staging anatomy of the soft twin.
+        tmp_sel_cols = ["NULL::bigint AS row_ix", '"uuid"'] + (["NULL::integer AS expected_version"] if guard else [])
+        _execute_pg(
+            conn,
+            f'CREATE TEMP TABLE "{tmp_name}" ON COMMIT DROP AS SELECT {", ".join(tmp_sel_cols)} FROM {table} WHERE false',
+            [],
+        )
+
+        # 2. batch INSERT match keys (+ expected_version)
+        batch_sz = _bulk_auto_batch_size(len(match_cols) + 1 + (1 if guard else 0))
+        for start in range(0, len(matches), batch_sz):
+            batch = matches[start : start + batch_sz]
+            values = []
+            tuples = []
+            for bi, rec in enumerate(batch):
+                values.append(start + bi)
+                ph = [f"${len(values)}"]
+                values.append(str(rec["uuid"]))
+                ph.append(f"${len(values)}")
+                if guard:
+                    values.append(versions[start + bi])
+                    ph.append(f"${len(values)}")
+                tuples.append("(" + ", ".join(ph) + ")")
+            cols = "row_ix, uuid" + (", expected_version" if guard else "")
+            _execute_pg(conn, f'INSERT INTO "{tmp_name}" ({cols}) VALUES {", ".join(tuples)}', values)
+            tx.assert_alive("hardDeleteMany")
+
+        # audit snapshot of rows about to be physically deleted (same tx) —
+        # gated on the trail exactly like the soft twin.
+        audit_enabled = bool(getattr(meta, "audit_trail", True) and auditable and actor is not None)
+        if audit_enabled:
+            tmp_old_name = f"tmp_old_{meta.table}_{_bulk_hex16()}"
+            join_pred = _bulk_join_predicate("t", "tmp", match_cols)
+            _execute_pg(
+                conn,
+                f'CREATE TEMP TABLE "{tmp_old_name}" ON COMMIT DROP AS SELECT t.* FROM {table} t '
+                f'INNER JOIN "{tmp_name}" tmp ON {join_pred}',
+                [],
+            )
+
+        # ambiguity guard — before any write
+        _execute_pg(conn, _bulk_ambiguous_sql(meta, match_cols, tmp_name, "hardDeleteMany"), [])
+
+        # version guard pre-check — stale/vanished rows abort the whole batch
+        if guard:
+            _execute_pg(conn, _bulk_stale_diagnose_sql(meta, match_cols, tmp_name, "version", "hardDeleteMany"), [])
+            tx.assert_alive("hardDeleteMany")
+
+        join_pred = _bulk_join_predicate(table, "tmp", match_cols)
+        sql = (
+            f'DELETE FROM {table} USING "{tmp_name}" tmp '
+            f"WHERE {join_pred}"
+            + (f' AND {table}."version" = tmp.expected_version' if guard and version_col is not None else "")
+        )
+        cur = _execute_pg(conn, sql, [])
+        affected = cur.rowcount if cur.rowcount is not None and cur.rowcount >= 0 else 0
+
+        # race guard — a concurrent commit slipped between the pre-check and
+        # the DELETE: all-or-nothing, roll back typed rather than persist partial.
+        if guard and affected < len(matches):
+            raise OptimisticLockErrorDal(
+                f"hardDeleteMany: {len(matches) - affected} row(s) changed concurrently during the bulk operation on "
+                f"{meta.entity_class} — rolled back."
+            )
+
+        # FLE shred — the reference-gap fix: keys of every purged secured
+        # subject die inside the same transaction. The soft delete family
+        # never shreds (the row survives, the key must too); a purge is the
+        # end of the bytes, so the key follows — idempotent on repeat runs
+        # via the destroyed_at IS NULL guard, same as the erasure plane.
+        has_secured = any(getattr(c, "field_secured", False) for c in meta.columns)
+        if has_secured and affected > 0:
+            _execute_pg(
+                conn,
+                f'UPDATE "{meta.schema}"."crypto_keys" SET wrapped_dek = NULL, destroyed_at = now()'
+                f' WHERE subject_id IN (SELECT "uuid"::text FROM "{tmp_name}") AND destroyed_at IS NULL',
+                [],
+            )
+
+        # 4. audit records atomically — delta = every column old→null, the
+        #    single-record HARD_DELETE semantics sourced from the snapshot.
+        if audit_enabled and tmp_old_name and affected > 0:
+            has_id = meta.col("id") is not None
+            q = chr(34)
+            delta_expr = ("," + chr(10) + "          ").join(
+                f"'{c.name}', jsonb_build_object('old', o.{q}{c.name}{q}, 'new', null)"
+                for c in meta.columns
+            )
+            nl = chr(10)
+            audit_sql = (
+                f'INSERT INTO "{meta.schema}"."{meta.table}_audit" ({"entity_id, " if has_id else ""}entity_uuid, action, changed_at, changed_by, version, delta){nl}'
+                + f"          SELECT {'o.' + q + 'id' + q + ', ' if has_id else ''}o.uuid, 'HARD_DELETE', clock_timestamp(), $1, o.{q}version{q},{nl}"
+                + f"            jsonb_build_object({nl}"
+                + f"              {delta_expr}{nl}"
+                + f"            ){nl}"
+                + f"          FROM {q}{tmp_old_name}{q} o"
+            )
+            _execute_pg(conn, audit_sql, [actor])
+
+        tx.commit()
+        return {"received": len(matches), "affected": affected}
+    except Exception:
+        tx.abort()
+        raise
+
+
 def execute_find_by_uuid(conn, meta: WriteEntityMeta, uuid_value, *, throw_if_not_found=True, deleted_records=None):
     if not UUID_V7_RE.match(str(uuid_value)):
         raise ValidationErrorDal(f"findByUUID on {meta.entity_class}: expected a uuid v7 value, got {uuid_value}")
