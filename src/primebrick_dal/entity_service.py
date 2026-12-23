@@ -27,6 +27,7 @@ from .entity import (
     AUDIT_UPDATED_BY,
     DELETABLE_DELETED_BY,
 )
+from .entity_events import build_draft, create_delta, diff_delta
 from .errors import PageOutOfRangeError, PageSizeExceededError, ValidationError
 from .executor import (
     NotFoundErrorDal,
@@ -36,6 +37,7 @@ from .executor import (
     execute_find_by_uuid,
     execute_restore,
     execute_update,
+    obliviate_rows as _executor_obliviate_rows,
     write_meta_from_decl,
 )
 from .query_plane import (
@@ -135,7 +137,8 @@ class EntityService:
     """The composition object returned by make_entity_service — currently the
     list surface alone, growing per wave exactly like the reference."""
 
-    def __init__(self, conn, entity, meta, actor, *, fle_custody=None):
+    def __init__(self, conn, entity, meta, actor, *, fle_custody=None, event_port=None, entity_api_name=None,
+                 _write_lock=None, _event_buffer=None):
         self.conn = conn
         self.entity = entity
         self.meta = meta or {}
@@ -145,6 +148,34 @@ class EntityService:
         # custody implementation; entities without secured columns never
         # consult it (zero-cost absence).
         self._fle_custody = fle_custody
+        # ── entity-events plane (W-EV.1) — mirror of the reference
+        # Repository emission contract (repository.ts emitEntityEvent): ──────
+        # the port is construction-injected exactly like the TS WriteOptions
+        # `events` binding; without it every write is eventless by
+        # construction (the raw executor path never emits). The port contract
+        # at this layer is SYNC fire-and-forget: emit(draft) returns before
+        # any I/O completes and never raises into the write — the async
+        # impedance of the NATS transport is absorbed at the wiring layer
+        # (sdk-py wire_entity_events), never here.
+        self._event_port = event_port
+        self._entity_api_name = entity_api_name
+        # The write lock serializes physical writes on the shared connection —
+        # one psycopg connection IS the brick doctrine, but psycopg serializes
+        # only individual statements: without this lock a plain write from
+        # another thread could physically land INSIDE an open transaction, and
+        # its direct-emitted event would lie if the tx rolls back. Reentrant
+        # so the transaction holder's own tx-scoped writes pass through.
+        # Shared parent↔tx-clones by construction injection.
+        if _write_lock is None:
+            import threading
+
+            _write_lock = threading.RLock()
+        self._write_lock = _write_lock
+        # The tx-scoped event buffer — set only on transaction clones, exactly
+        # the reference txRepo.eventBuffer anatomy: drafts append here inside
+        # the tx and drain post-COMMIT; on ROLLBACK the clone (and its buffer)
+        # dies silently — an event never precedes its durable write.
+        self._event_buffer = _event_buffer
         # single-declaration convergence — the write plane derives its meta
         # from the SAME EntityDecl the list plane consumes (W2.2); the brick
         # never restates the column inventory in a second vocabulary.
@@ -862,25 +893,183 @@ class EntityService:
         row = execute_find(self.conn, self._write_meta, filters=list(conditions or []), throw_if_not_found=False)
         return row is not None
 
+    # ── entity-events emission plane (W-EV.1) ─────────────────────────────
+    # Mirror of the reference emitEntityEvent anatomy (repository.ts:543-596)
+    # with the composition facts measured byte-exact in golden/events: one
+    # event per written row AFTER the write succeeds; a throwing write emits
+    # nothing; create carries after-only with a full delta, the other actions
+    # carry before+after with the exact diff.
+
+    def _fetch_full_row(self, uuid_value):
+        """The full internal row — surrogate id included — by uuid. Mirror of
+        the reference internal-row truth: the event carries everything the
+        row physically holds, unlike the caller-facing projection."""
+        cur = self.conn.execute(
+            f"SELECT * FROM {self._write_meta.qualified} WHERE uuid = %s",
+            [uuid_value],
+        )
+        row = cur.fetchone()
+        if row is None:
+            return None
+        cols = [d.name if hasattr(d, "name") else d[0] for d in cur.description]
+        # physical select order — update/delete/restore snapshots travel in
+        # this order by contract; CREATE reorders at construction (below).
+        return dict(zip(cols, row))
+
+    def _create_order(self, row):
+        """CREATE snapshots carry entity-declaration order with the surrogate
+        id LAST — the insert-returning construction order in the reference,
+        measured in golden/events (every other action uses physical order)."""
+        if row is None:
+            return None
+        meta_order = [c.name for c in self._write_meta.columns if c.role != "id"]
+        meta_order += [c.name for c in self._write_meta.columns if c.role == "id"]
+        return {k: row[k] for k in meta_order if k in row}
+
+    def _emit_write_event(self, *, action, uuid_value, actor, before, after, delta, version=None):
+        """The emission gates + dispatch — mirror of emitEntityEvent:
+        audit-trail entities never emit (internal bookkeeping, not domain
+        writes); with neither buffer nor port the write is eventless by
+        construction; inside a transaction the draft buffers on the tx clone;
+        outside, the port is invoked fire-and-forget — an emission failure
+        NEVER crosses into the write outcome."""
+        if getattr(self._write_meta, "audit_trail", False):
+            return
+        if self._event_buffer is None and self._event_port is None:
+            return
+        draft = build_draft(
+            action=action,
+            entity=self._entity_api_name or self._write_meta.table,
+            uuid_value=str(uuid_value),
+            actor=actor,
+            version=version if version is not None else (after.get("version") if after else None),
+            before=before,
+            after=after,
+            delta=delta,
+        )
+        if self._event_buffer is not None:
+            self._event_buffer.append(draft)
+            return
+        try:
+            self._event_port.emit(draft)
+        except Exception as exc:  # fire-and-forget — never fail the write
+            import sys as _sys
+
+            print(f"event emission failed (isolated, write unaffected): {exc}", file=_sys.stderr)
+
     def create(self, body, *, actor=None):
-        row = execute_add(self.conn, self._write_meta, dict(body or {}), self._resolve_actor(actor), fle_custody=self._fle_custody)
-        return self._dto_row(row)
+        with self._write_lock:
+            resolved = self._resolve_actor(actor)
+            row = execute_add(self.conn, self._write_meta, dict(body or {}), resolved, fle_custody=self._fle_custody)
+            uuid_value = str(row["uuid"])
+            after = self._create_order(self._fetch_full_row(uuid_value))
+            self._emit_write_event(
+                action="create", uuid_value=uuid_value, actor=resolved,
+                before=None, after=after, delta=create_delta(after or {}),
+            )
+            return self._dto_row(row)
 
     def update(self, uuid, body, *, actor=None):
-        payload = dict(body or {})
-        payload["uuid"] = uuid
-        row = execute_update(self.conn, self._write_meta, payload, self._resolve_actor(actor), fle_custody=self._fle_custody)
-        return self._dto_row(row)
+        with self._write_lock:
+            resolved = self._resolve_actor(actor)
+            before = self._fetch_full_row(uuid)
+            payload = dict(body or {})
+            payload["uuid"] = uuid
+            row = execute_update(self.conn, self._write_meta, payload, resolved, fle_custody=self._fle_custody)
+            after = self._fetch_full_row(uuid)
+            self._emit_write_event(
+                action="update", uuid_value=uuid, actor=resolved,
+                before=before, after=after, delta=diff_delta(before or {}, after or {}),
+            )
+            return self._dto_row(row)
 
     def delete(self, uuid, version, reasons=None, *, actor=None):
-        payload = {"uuid": uuid, "version": version, "reasons": reasons}
-        row = execute_delete(self.conn, self._write_meta, payload, self._resolve_actor(actor))
-        return self._dto_row(row)
+        with self._write_lock:
+            resolved = self._resolve_actor(actor)
+            before = self._fetch_full_row(uuid)
+            payload = {"uuid": uuid, "version": version, "reasons": reasons}
+            row = execute_delete(self.conn, self._write_meta, payload, resolved)
+            after = self._fetch_full_row(uuid)
+            self._emit_write_event(
+                action="delete", uuid_value=uuid, actor=resolved,
+                before=before, after=after, delta=diff_delta(before or {}, after or {}),
+            )
+            return self._dto_row(row)
 
     def restore(self, uuid, version, reasons=None, *, actor=None):
-        payload = {"uuid": uuid, "version": version, "reasons": reasons}
-        row = execute_restore(self.conn, self._write_meta, payload, self._resolve_actor(actor))
-        return self._dto_row(row)
+        with self._write_lock:
+            resolved = self._resolve_actor(actor)
+            before = self._fetch_full_row(uuid)
+            payload = {"uuid": uuid, "version": version, "reasons": reasons}
+            row = execute_restore(self.conn, self._write_meta, payload, resolved)
+            after = self._fetch_full_row(uuid)
+            self._emit_write_event(
+                action="restore", uuid_value=uuid, actor=resolved,
+                before=before, after=after, delta=diff_delta(before or {}, after or {}),
+            )
+            return self._dto_row(row)
+
+    def obliviate_rows(self, targets, *, actor=None):
+        """Oblivion primitive at the emission-capable layer — the executor
+        performs the physical acts (key destruction + anonymized_at stamping)
+        exactly like the reference Repository.obliviateRows; this layer adds
+        the reference's third act the raw executor does not carry: the thin
+        per-row entity event — action `update`, NO before/after/delta at all
+        (shredded rows are never diffed — subscribers re-read; repository.ts
+        obliviateRows step 3). Inside service.transaction the drafts buffer
+        and drain post-COMMIT, so the event never precedes its durable write.
+
+        targets: list of {schema, table, uuid} — the executor vocabulary."""
+        resolved = self._resolve_actor(actor)
+        _executor_obliviate_rows(self.conn, targets, actor=resolved)
+        for t in targets:
+            self._emit_write_event(
+                action="update", uuid_value=str(t["uuid"]), actor=resolved,
+                before=None, after=None, delta=None,
+            )
+
+    # ── transaction boundary (W-EV.1) — mirror of svc.transaction ──────────
+
+    def transaction(self, fn):
+        """Mirror of the reference `svc.transaction(fn)` (entity-service.ts
+        + the dal.txRunner drain anatomy): fn receives a tx-scoped service
+        clone sharing this connection; writes through the clone buffer their
+        event drafts instead of emitting; on COMMIT the buffer drains in
+        order through the port, fire-and-forget; on ROLLBACK the clone and
+        its buffer die silently — a rolled-back write never propagates.
+
+        The whole block runs under the write lock: physical writes from
+        other threads cannot interleave into the open transaction (on the
+        shared single connection they physically would), so a direct-emitted
+        event can never describe a write that the rollback erased."""
+        tx_svc = EntityService(
+            self.conn, self.entity, self.meta, self.actor,
+            fle_custody=self._fle_custody,
+            event_port=self._event_port,
+            entity_api_name=self._entity_api_name,
+            _write_lock=self._write_lock,
+            _event_buffer=[],
+        )
+        with self._write_lock:
+            try:
+                with self.conn.transaction():
+                    out = fn(tx_svc)
+            except Exception:
+                # rollback already happened at the context exit — the buffered
+                # drafts die with the clone, nothing propagates. A COMMIT
+                # failure takes the same path: no drain, exception honestly.
+                raise
+            drafts = tx_svc._event_buffer
+            tx_svc._event_buffer = None
+            if self._event_port is not None:
+                for draft in drafts:
+                    try:
+                        self._event_port.emit(draft)
+                    except Exception as exc:  # fire-and-forget — the write IS durable
+                        import sys as _sys
+
+                        print(f"event emission failed post-commit (isolated): {exc}", file=_sys.stderr)
+            return out
 
     def audit(self, uuid, page, limit):
         """Audit-trail read — honest-empty for the canonical entity family:
@@ -927,16 +1116,21 @@ def _svc_resolution_sql(col_ref):
     return name_sql, match_sql
 
 
-def make_entity_service(conn, entity=None, meta=None, actor=None, schema=None, *, fle_custody=None):
+def make_entity_service(conn, entity=None, meta=None, actor=None, schema=None, *, fle_custody=None, event_port=None, entity_api_name=None):
     """The composition factory — mirror of `dal.entityService(cfg)`. The python
     port takes the raw psycopg connection directly (the testee owns search_path
     and lifecycle); entity + meta are mandatory construction facts — without
     them the search scope and sortable universe cannot derive (the reference
-    throws the same class of construction error)."""
+    throws the same class of construction error). event_port is the sync
+    fire-and-forget emission binding (W-EV.1) — without it every write is
+    eventless by construction, exactly like the reference WriteOptions."""
     if entity is None:
         raise ValidationError("make_entity_service requires `entity` — the declaration owns the physical facts")
     if meta is None:
         raise ValidationError(
             f"make_entity_service requires `meta` for {entity.entity_class} — without it, the search scope cannot be derived."
         )
-    return EntityService(conn, entity, meta, actor or (lambda: "system"), fle_custody=fle_custody)
+    return EntityService(
+        conn, entity, meta, actor or (lambda: "system"),
+        fle_custody=fle_custody, event_port=event_port, entity_api_name=entity_api_name,
+    )
