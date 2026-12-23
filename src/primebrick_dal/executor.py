@@ -966,13 +966,20 @@ class _BulkTx:
         self._txctx = None
 
     def __enter__(self):
-        status = self.conn.info.transaction_status
-        # psycopg pq enum: 0=IDLE (no open transaction), 2=INTRANS, 3=INERROR.
-        # On the autocommit channel outside any block the status is IDLE.
-        self.owned = int(status) == 0
-        if self.owned:
-            self._txctx = self.conn.transaction()
-            self._txctx.__enter__()
+        # Always open the transaction context — never sniff the instantaneous
+        # transaction_status: on the shared connection a concurrent read makes
+        # the status ACTIVE(1) at check time, and a wrongly-skipped BEGIN is
+        # catastrophic (CREATE TEMP TABLE ... ON COMMIT DROP commits instantly
+        # in autocommit mode and the staging table dies with its own statement).
+        # psycopg nests transaction() as a SAVEPOINT when the caller already
+        # owns a transaction — exactly the reference semantics ("a nested BEGIN
+        # would warn-no-op and a COMMIT would commit the caller's work early"):
+        # the savepoint RELEASE commits nothing outer, the rollback undoes only
+        # the op's own work, and ON COMMIT DROP lives to the outermost commit.
+        # The safe direction is owning: the worst case is correct behavior.
+        self.owned = True
+        self._txctx = self.conn.transaction()
+        self._txctx.__enter__()
         if self.timeout_ms and self.timeout_ms > 0:
             _execute_pg(self.conn, f"SET LOCAL statement_timeout TO {int(self.timeout_ms)}", [])
             import time as _time
@@ -1351,6 +1358,264 @@ def execute_restore_many(conn, meta: WriteEntityMeta, matches: list, actor: str,
 
         tx.commit()
         return {"received": len(matches), "affected": affected}
+    except Exception:
+        tx.abort()
+        raise
+
+
+def execute_update_many(conn, meta: WriteEntityMeta, rows: list, actor: str, *, fle_custody=None, timeout_ms=None) -> dict:
+    """Bulk update — byte-faithful port of the reference updateMany.
+
+    rows: list of dicts carrying the row identity (`uuid`), the caller-
+    observed `version` and the field values to write. The wire contract
+    merges one shared `set` into every item — uniform shape by construction;
+    direct callers with mixed shapes read missing keys as null exactly like
+    the reference (`rec[k] ?? null`).
+
+    Anatomy (mirror of the reference):
+    1. FLE interception — rows carrying secured values are partitioned
+       base/secured per row; rows updating ONLY secured fields skip the base
+       machine entirely but still reseal. The reseal runs inside the SAME
+       transaction as the base write — one commit, one truth.
+    2. The temp-table machine — update columns derive from the first row's
+       keys (identity props and version excluded); values staged per row
+       with the audit columns inline (updated_at clock_timestamp(),
+       updated_by the actor); one UPDATE ... FROM with SET col = tmp.col;
+       ambiguity/stale/race guards identical to the delete/restore twins;
+       audit rows UPDATE atomically (delta excludes created_* AND
+       deleted_* — the reference's update-specific filter).
+    3. Unique conflicts carry no dedicated bulk diagnosis in the reference
+       either — PG raises 23505 mid-transaction, everything rolls back, the
+       wire mapper types it (ERR04/ERR05 409). Honest by construction.
+
+    Returns {"received", "affected"} — the reference BulkResult.
+    """
+    if len(rows) == 0:
+        return {"received": 0, "affected": 0}
+
+    # ── identity resolution + strict version guard (same as the twins) ────
+    uuid_col = meta.col("uuid")
+    if uuid_col is None:
+        raise ValidationErrorDal(f"updateMany: entity {meta.entity_class} has no uuid column — bulk identity cannot resolve")
+    present = [m.get("uuid") is not None for m in rows]
+    if not all(present):
+        ix = present.index(False)
+        raise MatchSelectorErrorDal(
+            f"updateMany on {meta.entity_class}: 'uuid' is required in every item"
+            f" — missing at index {ix}"
+        )
+    match_cols = ["uuid"]
+
+    version_col = meta.col("version")
+    auditable = version_col is not None
+    versions = [None] * len(rows)
+    guard = version_col is not None
+    if guard:
+        missing = []
+        for i, rec in enumerate(rows):
+            v = rec.get("version")
+            if v is None:
+                missing.append({"index": i, "input": rec.get("uuid")})
+            else:
+                versions[i] = int(v)
+        if missing:
+            raise MissingVersionErrorDal(
+                f"updateMany: {len(missing)} of {len(rows)} rows are missing 'version' — bulk updateMany on auditable "
+                f"{meta.entity_class} is all-or-nothing and requires the caller-observed version per row."
+            )
+
+    # ── update columns from the first row — identity props and version are
+    #    never SET columns (mirror of the reference derivation).
+    first = rows[0]
+    secured_names_all = [c.name for c in meta.columns if getattr(c, "field_secured", False)]
+    # the reference filter: keys present in the dict — undefined ≠ null;
+    # python dicts carry presence by key membership exactly.
+    update_keys = [k for k in first.keys() if k not in ("uuid", "version", "id")]
+    if len(update_keys) == 0:
+        raise ValidationErrorDal("updateMany: no columns to update (only identity props provided?)")
+    for k in update_keys:
+        if meta.by_name(k) is None:
+            raise ValidationErrorDal(f"updateMany: unknown column/property {k}")
+
+    # ── FLE partition — base/secured key split (mirror of the reference
+    #    partitionSecuredKeys interception; the wire shape is uniform, so the
+    #    key-level split IS the row-level one).
+    secured_in_play = [k for k in update_keys if k in secured_names_all]
+    base_update_keys = [k for k in update_keys if k not in secured_names_all]
+    any_secured = len(secured_in_play) > 0
+
+    if any_secured:
+        for rec in rows:
+            if rec.get("uuid") is None:
+                raise FleSubjectRequiredError(
+                    f"updateMany: {meta.entity_class} secured write requires the uuid identity in every row — "
+                    "the key subject cannot exist without it"
+                )
+        if fle_custody is None:
+            raise FleCustodyNotConfiguredError(
+                f'updateMany on secured fields of "{meta.schema}"."{meta.table}" without an injected custody port — '
+                "sealing is impossible, so the write is impossible (fail-closed by construction)"
+            )
+
+    updated_at_col = meta.col("updated_at")
+    updated_by_col = meta.col("updated_by")
+
+    table = meta.qualified
+    tmp_name = f"tmp_update_{meta.table}_{_bulk_hex16()}"
+    tmp_old_name = None
+
+    tx = _BulkTx(conn, timeout_ms)
+    tx.__enter__()
+    try:
+        affected = 0
+        base_work = len(base_update_keys) > 0
+        if base_work:
+            # 1. temp table — row_ix + identity + update cols + audit cols +
+            #    expected_version; types derive FROM THE REAL TABLE.
+            q = chr(34)
+            tmp_sel_cols = ["NULL::bigint AS row_ix", '"uuid"']
+            tmp_sel_cols += [f'{q}{k}{q}' for k in base_update_keys]
+            if auditable and actor is not None:
+                if updated_at_col is not None:
+                    tmp_sel_cols.append('"updated_at"')
+                if updated_by_col is not None:
+                    tmp_sel_cols.append('"updated_by"')
+            if guard:
+                tmp_sel_cols.append("NULL::integer AS expected_version")
+            _execute_pg(
+                conn,
+                f'CREATE TEMP TABLE "{tmp_name}" ON COMMIT DROP AS SELECT {", ".join(tmp_sel_cols)} FROM {table} WHERE false',
+                [],
+            )
+
+            # 2. batch INSERT — values staged per row; audit cols inline
+            #    (updated_at clock_timestamp() inline, updated_by the actor).
+            all_tmp_keys = ["uuid"] + list(base_update_keys)
+            if auditable and actor is not None:
+                if updated_at_col is not None:
+                    all_tmp_keys.append("updated_at")
+                if updated_by_col is not None:
+                    all_tmp_keys.append("updated_by")
+            batch_sz = _bulk_auto_batch_size(len(all_tmp_keys) + 1 + (1 if guard else 0))
+            for start in range(0, len(rows), batch_sz):
+                batch = rows[start : start + batch_sz]
+                values = []
+                tuples = []
+                for bi, rec in enumerate(batch):
+                    params = []
+                    values.append(start + bi)
+                    params.append(f"${len(values)}")
+                    for k in all_tmp_keys:
+                        if k == "uuid":
+                            values.append(str(rec["uuid"]))
+                            params.append(f"${len(values)}")
+                        elif k == "updated_at":
+                            params.append("clock_timestamp()")
+                        elif k == "updated_by":
+                            values.append(actor)
+                            params.append(f"${len(values)}")
+                        else:
+                            values.append(rec.get(k))
+                            params.append(f"${len(values)}")
+                    if guard:
+                        values.append(versions[start + bi])
+                        params.append(f"${len(values)}")
+                    tuples.append("(" + ", ".join(params) + ")")
+                cols_sql = "row_ix, " + ", ".join(f'{chr(34)}{k}{chr(34)}' for k in all_tmp_keys) + (", expected_version" if guard else "")
+                _execute_pg(conn, f'INSERT INTO "{tmp_name}" ({cols_sql}) VALUES {", ".join(tuples)}', values)
+                tx.assert_alive("updateMany")
+
+            # 3. SET clause — update cols from tmp, audit cols from tmp,
+            #    version increments on the table side.
+            set_cols = [f'{chr(34)}{k}{chr(34)} = tmp.{chr(34)}{k}{chr(34)}' for k in base_update_keys]
+            if auditable and actor is not None:
+                if updated_at_col is not None:
+                    set_cols.append('"updated_at" = tmp."updated_at"')
+                if updated_by_col is not None:
+                    set_cols.append('"updated_by" = tmp."updated_by"')
+                if version_col is not None:
+                    set_cols.append(f'"version" = {table}."version" + 1')
+
+            audit_enabled = bool(getattr(meta, "audit_trail", True) and auditable and actor is not None)
+            if audit_enabled:
+                tmp_old_name = f"tmp_old_{meta.table}_{_bulk_hex16()}"
+                join_pred = _bulk_join_predicate("t", "tmp", match_cols)
+                _execute_pg(
+                    conn,
+                    f'CREATE TEMP TABLE "{tmp_old_name}" ON COMMIT DROP AS SELECT t.* FROM {table} t '
+                    f'INNER JOIN "{tmp_name}" tmp ON {join_pred}',
+                    [],
+                )
+
+            _execute_pg(conn, _bulk_ambiguous_sql(meta, match_cols, tmp_name, "updateMany"), [])
+
+            if guard:
+                _execute_pg(conn, _bulk_stale_diagnose_sql(meta, match_cols, tmp_name, "version", "updateMany"), [])
+                tx.assert_alive("updateMany")
+
+            join_pred = _bulk_join_predicate(table, "tmp", match_cols)
+            sql = (
+                f'UPDATE {table} SET {", ".join(set_cols)} FROM "{tmp_name}" tmp '
+                f"WHERE {join_pred}"
+                + (f' AND {table}."version" = tmp.expected_version' if guard and version_col is not None else "")
+            )
+            cur = _execute_pg(conn, sql, [])
+            affected = cur.rowcount if cur.rowcount is not None and cur.rowcount >= 0 else 0
+
+            if guard and affected < len(rows):
+                raise OptimisticLockErrorDal(
+                    f"updateMany: {len(rows) - affected} row(s) changed concurrently during the bulk operation on "
+                    f"{meta.entity_class} — rolled back."
+                )
+
+            # 4. audit rows — UPDATE action; the delta filter excludes
+            #    created_* AND deleted_* (the reference's update-specific
+            #    column filter).
+            if audit_enabled and tmp_old_name and affected > 0:
+                has_id = meta.col("id") is not None
+                delta_cols = [
+                    c for c in meta.columns
+                    if c.role not in ("created_at", "created_by", "deleted_at", "deleted_by")
+                ]
+                q = chr(34)
+                delta_expr = ("," + chr(10) + "          ").join(
+                    f"'{c.name}', CASE WHEN o.{q}{c.name}{q} IS DISTINCT FROM u.{q}{c.name}{q} "
+                    f"THEN jsonb_build_object('old', o.{q}{c.name}{q}, 'new', u.{q}{c.name}{q}) END"
+                    for c in delta_cols
+                )
+                join_uo = _bulk_join_predicate("u", "o", match_cols)
+                nl = chr(10)
+                audit_sql = (
+                    f'INSERT INTO "{meta.schema}"."{meta.table}_audit" ({"entity_id, " if has_id else ""}entity_uuid, action, changed_at, changed_by, version, delta){nl}'
+                    + f"          SELECT {'u.' + q + 'id' + q + ', ' if has_id else ''}u.uuid, 'UPDATE', clock_timestamp(), $1, u.{q}version{q},{nl}"
+                    + f"            jsonb_strip_nulls(jsonb_build_object({nl}"
+                    + f"              {delta_expr}{nl}"
+                    + f"            )){nl}"
+                    + f"          FROM {table} u{nl}"
+                    + f"          INNER JOIN {q}{tmp_old_name}{q} o ON {join_uo}"
+                )
+                _execute_pg(conn, audit_sql, [actor])
+        else:
+            # rows updating ONLY secured fields — the base machine correctly
+            # has nothing to do; affected counts zero base writes (mirror of
+            # the reference { received, affected: 0 } passthrough shape).
+            affected = 0
+
+        # ── FLE reseal — per-row, inside the SAME transaction: seal the
+        #    secured values under each subject's key and upsert the ext row.
+        if any_secured:
+            execute = _fle_execute_channel(conn)
+            for rec in rows:
+                subject = str(rec["uuid"])
+                secured_payload = {k: rec.get(k) for k in secured_in_play}
+                sealed = seal_secured_values(meta.schema, subject, secured_in_play, secured_payload, fle_custody, execute)
+                write_ext_row(meta.schema, meta.table, subject, sealed, execute)
+            tx.assert_alive("updateMany")
+
+        tx.commit()
+        # reference shape: withBaseWork empty → { received, affected: 0 } —
+        # the reseal is not a base-table write and never counts as one.
+        return {"received": len(rows), "affected": affected}
     except Exception:
         tx.abort()
         raise
