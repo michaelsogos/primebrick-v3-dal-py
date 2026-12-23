@@ -144,11 +144,20 @@ def write_meta_from_decl(decl):
     DDL pin stays int4 — the reference's own two-plane divergence, mirrored."""
     audit_rank = {"created_at": 0, "created_by": 1, "updated_at": 2, "updated_by": 3, "version": 4}
     deletable_rank = {"deleted_at": 0, "deleted_by": 1}
-    own = [c for c in decl.columns if not c.audit_type and not c.deletable_type]
+    # anonymized_at — the system-owned erasure marker (piece 7.5) is neither
+    # audit nor deletable, but the reference auto-derives it AFTER the whole
+    # decorated inventory (entity-decorators.ts:1807-1820 — append-last into
+    # the columns object), so the runtime echo carries it in absolute tail
+    # position. Without this split it would land in the own group ahead of
+    # the audit columns — the declaration-order divergence the fle-erasure
+    # census measured. Byte-neutral for every non-secured entity: the marker
+    # only exists when secured columns are declared.
+    anonymized = [c for c in decl.columns if c.name == "anonymized_at"]
+    own = [c for c in decl.columns if not c.audit_type and not c.deletable_type and c.name != "anonymized_at"]
     audit = sorted((c for c in decl.columns if c.audit_type), key=lambda c: audit_rank.get(c.audit_type, 99))
     deletable = sorted((c for c in decl.columns if c.deletable_type), key=lambda c: deletable_rank.get(c.deletable_type, 99))
     columns = []
-    for c in own + audit + deletable:
+    for c in own + audit + deletable + anonymized:
         role = None
         if c.name == "uuid":
             role = "uuid"
@@ -816,6 +825,55 @@ def execute_delete(conn, meta: WriteEntityMeta, payload: dict, actor: str) -> di
 
 def execute_restore(conn, meta: WriteEntityMeta, payload: dict, actor: str) -> dict:
     return _execute_soft_write(conn, meta, payload, actor, restoring=True)
+
+
+def obliviate_rows(conn, targets, *, actor: str):
+    """Oblivion primitive (piece 9 ratified — crypto-shredding), mirror of the
+    reference `Repository.obliviateRows` (repository.ts:673): the platform
+    provides the batch-destroy primitive, target-set-agnostic; the DOMAIN op
+    resolves the ownership chain and owns the transaction boundary. For every
+    target row, two SQL acts on this channel:
+
+    1. key destruction — indiscriminate per-row shredding: the per-record key
+       dying evaporates every secured value of the row together, by physics.
+       `UPDATE crypto_keys SET wrapped_dek = NULL, destroyed_at = now()` —
+       the guard `destroyed_at IS NULL` makes repeat runs no-ops on the key
+       row; rows whose key never existed (no secured writes yet) are
+       legitimate no-ops — the UPDATE simply matches nothing.
+    2. anonymized_at stamping with the concurrency-coherent version bump —
+       soft-deleted rows are targets like any other: the trash is not
+       oblivion.
+
+    The primitive runs on the caller's channel exactly like the reference:
+    inside a caller-managed transaction the acts join it atomically; on an
+    autocommit channel each statement is its own commit. The reference's
+    third act — the thin entity event — has no python counterpart yet (the
+    cross-instance events plane is a ledgered frontier): the in-process RAM
+    coherence the event carries in the reference is mirrored here DIRECTLY,
+    the same way the write path's write-through already is — the drop is
+    eager in-process, so a hot-column query never serves shredded plaintext
+    after the oblio returns. The eager drop diverges from the reference's
+    post-commit drain only in the mid-transaction-rollback corner (the index
+    would miss a row the database kept until the next warm scan) — accepted
+    and documented, matching the write-through doctrine already ratified.
+    """
+    from .ram_index import ram_index_drop_row
+
+    for t in targets:
+        schema = t["schema"]
+        table = t["table"]
+        uuid = str(t["uuid"])
+        conn.execute(
+            f'UPDATE "{schema}"."crypto_keys" SET wrapped_dek = NULL, destroyed_at = now()'
+            " WHERE subject_id = %s AND destroyed_at IS NULL",
+            [uuid],
+        )
+        conn.execute(
+            f'UPDATE "{schema}"."{table}" SET anonymized_at = now(), updated_at = now(), version = version + 1'
+            " WHERE uuid = %s",
+            [uuid],
+        )
+        ram_index_drop_row(schema, table, uuid)
 
 
 # ─── $n → %s placeholder translation (psycopg execution seam) ───────────────

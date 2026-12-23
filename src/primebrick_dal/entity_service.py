@@ -29,6 +29,7 @@ from .entity import (
 )
 from .errors import PageOutOfRangeError, PageSizeExceededError, ValidationError
 from .executor import (
+    NotFoundErrorDal,
     execute_add,
     execute_delete,
     execute_find,
@@ -811,10 +812,47 @@ class EntityService:
             return None
         return {k: _to_dto_value(v) for k, v in row.items()}
 
-    def get(self, uuid, *, throw_if_not_found=True):
-        row = execute_find_by_uuid(self.conn, self._write_meta, uuid, throw_if_not_found=throw_if_not_found)
-        if row is not None:
-            self._decrypt_secured_rows([row])
+    def get(self, uuid, *, throw_if_not_found=True, deleted_records=None):
+        """The by-uuid door — mirror of entity-service.ts get (line 1747): the
+        reference reads through the FULL read composition (projectRead +
+        displayJoins), never the write-executor find: the row carries the
+        actor ref enrichment triplets (created_by_name/_ref_entity/_ref_key …)
+        exactly like the list rows, the surrogate id never reaches the wire,
+        and secured columns project ciphertext-shaped from the ext join and
+        open at the decrypt edge — a destroyed key absorbing into property
+        ABSENCE (piece 9 — the shell survives, the person does not)."""
+        projections, joins = self._list_shape()
+        base_ref = self.entity.qualified
+        has_deleted_at = any(c.deletable_type == "deleted_at" for c in self.entity.columns)
+        deleted_mode = self._coerce_deleted_records(deleted_records)
+        translated = self._translate_filters([{"field": "uuid", "op": "=", "value": str(uuid)}], "AND")
+        sql, params = build_select(
+            base_ref=base_ref,
+            projections=projections,
+            joins=joins,
+            filters=translated or [],
+            deleted_mode=deleted_mode,
+            has_deleted_at=has_deleted_at,
+            sorting=[],
+            limit=1,
+            offset=0,
+            include_total_records_window=False,
+            entity=self.entity,
+            pg_type_of=self._pg_type_of,
+        )
+        cur = self.conn.cursor()
+        try:
+            cur.execute(sql, params)
+            cols_meta = [d.name if hasattr(d, "name") else d[0] for d in cur.description]
+            rows = [{k: v for k, v in zip(cols_meta, tup)} for tup in cur.fetchall()]
+        finally:
+            cur.close()
+        if not rows:
+            if throw_if_not_found:
+                raise NotFoundErrorDal(f"No {self.entity.table} found with uuid {uuid}")
+            return None
+        row = rows[0]
+        self._decrypt_secured_rows([row])
         return self._dto_row(row)
 
     def check_exists(self, conditions):

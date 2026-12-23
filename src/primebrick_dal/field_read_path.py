@@ -13,7 +13,7 @@ custody port is synchronous — the mirror is mechanical, never async-dressed.
 
 from primebrick_core.ext_json import loads as ext_json_parse
 
-from .field_write_path import FleCustodyNotConfiguredError, FleKeyDestroyedError
+from .field_write_path import FleCustodyNotConfiguredError, is_fle_key_destroyed
 
 ENC_PREFIX = "enc:v1:"
 
@@ -21,10 +21,6 @@ ENC_PREFIX = "enc:v1:"
 def row_carries_ciphertext(row: dict, secured_prop_keys) -> bool:
     """Whether a hydrated row carries any ciphertext-shaped secured value."""
     return any(isinstance(row.get(k), str) and row[k].startswith(ENC_PREFIX) for k in secured_prop_keys)
-
-
-def is_fle_key_destroyed(err) -> bool:
-    return isinstance(err, FleKeyDestroyedError)
 
 
 def open_rows_secured_in_place(*, schema, rows, secured_prop_keys, custody, execute):
