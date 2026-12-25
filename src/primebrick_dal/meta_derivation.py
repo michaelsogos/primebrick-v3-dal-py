@@ -48,97 +48,11 @@ def _ts_typeof_bigint(value) -> bool:
     return isinstance(value, int) and not isinstance(value, bool)
 
 
-# ─── sequence pattern grammar — core sequence.ts closed-grammar gate ────────
+# ─── sequence pattern grammar — canonical home is primebrick_core.sequence ──
+# (W-SEQNOW.1: the engine moved to core-py byte-exact — the shared-generator
+# doctrine of core/sequence.ts; this module re-exports for consumer stability).
 
-_DATE_TOKENS = {"yyyy", "yy", "MM", "dd", "q"}
-_TIME_TOKENS = {"HH", "hh", "mm", "ss"}
-_SEZ_TOKENS = {"sez", "sez2", "sez3"}
-_MAX_COUNTER_WIDTH = 19
-
-
-def parse_sequence_pattern(source: str) -> dict:
-    """Mirror of parseSequencePattern — the construction gate. Returns the
-    parsed shape; anything outside the closed grammar raises ValueError with
-    the byte-exact reference message."""
-    if not isinstance(source, str) or len(source) == 0:
-        raise ValueError("sequence pattern must be a non-empty string")
-    segments = []
-    seen_dates: set = set()
-    seen_times: set = set()
-    seen_sez: set = set()
-    counter_width = 0
-    counters = 0
-    literal = ""
-
-    def flush():
-        nonlocal literal
-        if len(literal) > 0:
-            segments.append({"kind": "literal", "text": literal})
-            literal = ""
-
-    i = 0
-    while i < len(source):
-        ch = source[i]
-        if ch == "{":
-            if i + 1 < len(source) and source[i + 1] == "{":
-                literal += "{"
-                i += 2
-                continue
-            end = source.find("}", i + 1)
-            if end == -1:
-                raise ValueError(f"sequence pattern: unclosed '{{' at index {i}")
-            flush()
-            token = source[i + 1 : end]
-            if token == "seq" or token.startswith("seq:"):
-                counters += 1
-                if token != "seq":
-                    w_raw = token[4:]
-                    try:
-                        w = int(w_raw)
-                        is_int = str(w) == w_raw or (w_raw.startswith("-") and str(w) == w_raw)
-                    except ValueError:
-                        w, is_int = 0, False
-                    if not is_int or w < 1 or w > _MAX_COUNTER_WIDTH:
-                        raise ValueError(
-                            f"sequence pattern: {{seq:{w_raw}}} — width must be an integer 1..{_MAX_COUNTER_WIDTH}"
-                        )
-                    counter_width = w
-                segments.append({"kind": "counter", "width": counter_width})
-            elif token in _SEZ_TOKENS:
-                if token in seen_sez:
-                    raise ValueError(f"sequence pattern: {{{token}}} appears twice")
-                seen_sez.add(token)
-                segments.append({"kind": "sez", "slot": token})
-            elif token in _DATE_TOKENS:
-                if token in seen_dates:
-                    raise ValueError(f"sequence pattern: {{{token}}} appears twice")
-                seen_dates.add(token)
-                segments.append({"kind": "date", "token": token})
-            elif token in _TIME_TOKENS:
-                if token in seen_times:
-                    raise ValueError(f"sequence pattern: {{{token}}} appears twice")
-                seen_times.add(token)
-                segments.append({"kind": "time", "token": token})
-            elif token == "":
-                raise ValueError(f"sequence pattern: empty token '{{}}' at index {i}")
-            else:
-                raise ValueError(f"sequence pattern: unknown token '{{{token}}}' at index {i}")
-            i = end + 1
-            continue
-        if ch == "}":
-            if i + 1 < len(source) and source[i + 1] == "}":
-                literal += "}"
-                i += 2
-                continue
-            raise ValueError(f"sequence pattern: unescaped '}}' at index {i}")
-        literal += ch
-        i += 1
-    flush()
-    if counters == 0:
-        raise ValueError("sequence pattern: exactly one {seq[:width]} slot is required — found none")
-    if counters > 1:
-        raise ValueError(f"sequence pattern: exactly one {{seq[:width]}} slot is allowed — found {counters}")
-    return {"source": source, "segments": segments, "counter_width": counter_width}
+from primebrick_core.sequence import parse_sequence_pattern  # noqa: F401
 
 
 def sequence_bound_uuid(seed: str) -> str:
