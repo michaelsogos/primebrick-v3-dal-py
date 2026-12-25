@@ -145,7 +145,7 @@ class ColumnSpec:
         precision: int | None = None,
         scale: int | None = None,
         nullable: bool | None = None,
-        unique: bool = False,
+        unique: bool | tuple = False,
         key: bool = False,
         default_sql: str | None = None,
         identity: bool = False,
@@ -170,7 +170,22 @@ class ColumnSpec:
         self.precision = precision
         self.scale = scale
         self.nullable = nullable
-        self.unique = unique
+        # overloaded @Unique mirror (W-UQCOMP.1): True bare = auto single-column
+        # group; the tuple ("name", order) = composite membership. Validation is
+        # eager — a malformed group is a boot error at declaration time.
+        self.unique_group = None
+        if isinstance(unique, tuple):
+            if len(unique) != 2 or not isinstance(unique[0], str) or not unique[0]:
+                raise TypeError(
+                    "unique group membership requires a non-empty group name string — "
+                    'use unique=True bare or unique=("group_name", order)'
+                )
+            if not isinstance(unique[1], int) or isinstance(unique[1], bool):
+                raise TypeError("unique group order must be an int — the member position inside the composite identity")
+            self.unique = True
+            self.unique_group = {"name": unique[0], "order": unique[1]}
+        else:
+            self.unique = bool(unique)
         self.key = key
         self.default_sql = default_sql
         self.identity = identity
@@ -343,7 +358,7 @@ def _collect_annotations(cls) -> dict:
     return {name: collected[name] for name in order}
 
 
-def derive_entity_decl(cls, table: str | None, schema: str | None) -> EntityDecl:
+def derive_entity_decl(cls, table: str | None, schema: str | None, unique_indexes: list | None = None) -> EntityDecl:
     """The derivation — runs at class-definition time inside @entity. Every
     annotated field is a column by convention (the TS undecorated-prop rule);
     a ColumnSpec overrides/extends the annotation facts."""
@@ -394,6 +409,7 @@ def derive_entity_decl(cls, table: str | None, schema: str | None) -> EntityDecl
             pg_type,
             key=spec.key,
             unique=spec.unique,
+            unique_group=spec.unique_group,
             nullable=nullable,
             audit=spec.audit or False,
             deletable=spec.deletable or False,
@@ -566,19 +582,30 @@ def derive_entity_decl(cls, table: str | None, schema: str | None) -> EntityDecl
         domain_columns=tuple(writable),
         audit_trail=getattr(cls, "__audit_trail_pin__", False),
         calculated=calculated,
+        unique_indexes={u["name"]: {k: v for k, v in u.items() if k != "name"} for u in unique_indexes} if unique_indexes else None,
     )
 
 
-def entity(table: str | None = None, *, schema: str | None = None, audit_trail: bool = False):
+def entity(table: str | None = None, *, schema: str | None = None, audit_trail: bool = False, unique_indexes: list | None = None):
     """`@entity("customer", schema="crm")` — the class decorator. Derives the
     canonical EntityDecl at class-definition time and pins it on the class:
     `CustomerEntity.__entity_decl__` — one class feeding every consumer,
     exactly like the TS reference decorator chain. `audit_trail=True` is the
-    opt-in `@AuditTrail()` mirror: the entity HAS a `<table>_audit` trail."""
+    opt-in `@AuditTrail()` mirror: the entity HAS a `<table>_audit` trail.
+    `unique_indexes` is the @UniqueIndex class-level mirror (W-UQCOMP.1):
+    [{"name": ..., "nulls_not_distinct": bool?, "where": str?, "alive_only": bool?}]
+    — the nulls/partial semantics of named composite groups."""
+
+    if unique_indexes is not None:
+        if not isinstance(unique_indexes, list):
+            raise TypeError("unique_indexes must be a list of spec dicts")
+        for u in unique_indexes:
+            if not isinstance(u, dict) or not isinstance(u.get("name"), str) or not u["name"]:
+                raise TypeError('unique_indexes entries require a non-empty "name" — the composite group they qualify')
 
     def wrap(cls):
         cls.__audit_trail_pin__ = audit_trail
-        cls.__entity_decl__ = derive_entity_decl(cls, table, schema)
+        cls.__entity_decl__ = derive_entity_decl(cls, table, schema, unique_indexes)
         return cls
 
     return wrap

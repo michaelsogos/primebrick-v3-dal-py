@@ -1307,7 +1307,7 @@ class EntityService:
             )
             return self._dto_row(row)
 
-    def bulk_create(self, rows, *, actor=None, timeout_ms=None):
+    def bulk_create(self, rows, *, actor=None, timeout_ms=None, conflict_keys=None):
         """Bulk insert — the internal addMany plane (repository.ts:4623-4905).
         Never a wire action — the reference entity-service carries no
         bulkCreate at all; this method is the python-shaped access for
@@ -1330,6 +1330,7 @@ class EntityService:
             result = execute_add_many(
                 self.conn, self._write_meta, rows, resolved,
                 fle_custody=self._fle_custody, timeout_ms=timeout_ms,
+                conflict_keys=conflict_keys,
             )
             uuids = [str(r["uuid"]) for r in rows if isinstance(r, dict) and r.get("uuid")]
             if result["affected"] > 0 and uuids:

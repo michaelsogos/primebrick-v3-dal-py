@@ -60,6 +60,7 @@ class Column:
     personal_data: bool = False     # @FieldSecured({personal_data:true}) — erasure-cascade marker, served in meta
     clone: object = False           # @CloneField discriminant — cloned_from/cloned_at/cloned_by
     reason_of: Optional[str] = None  # @ReasonOf — this column carries the transition reason OF the named source field
+    unique_group: object = None     # composite @Unique("name", order) membership — tuple (name, order); bare unique=True stays the auto single-column group
 
     @property
     def inferred_pg_type(self) -> str:
@@ -135,6 +136,12 @@ class EntityDecl:
     # write path guards its rows against orphaning an active graph path
     # (evaluate_reason_anti_orphan, ERR14). None for every ordinary entity.
     reason_vocabulary_of: object = None   # tuple (owner_table, parent_field) or None
+    # @UniqueIndex class-level specs (W-UQCOMP.1) — mirror of the reference
+    # decls map: {name: {"nulls_not_distinct": bool, "where": str|None,
+    # "alive_only": bool|None}} — the partial/nulls semantics of the named
+    # composite groups. Empty/None = every group runs the default contract
+    # (NULLS DISTINCT, aliveOnly=deletable on the DDL side).
+    unique_indexes: object = None
 
     @property
     def key_column(self) -> Column:
