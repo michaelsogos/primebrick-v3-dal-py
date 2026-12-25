@@ -296,6 +296,15 @@ def _validate_sequence_decl(cls_name: str, prop: str, decl: dict) -> None:
     where = f"{cls_name}.{prop}"
     if not isinstance(decl, dict) or not decl.get("pattern") or not isinstance(decl["pattern"], str):
         raise TypeError(f"{where}: sequence requires a decl with a non-empty pattern string")
+    # grammar gate at decoration time (W-SEQNOW.1) — mirror of the reference
+    # @SequenceField parseSequencePattern probe: an invalid pattern is a boot
+    # error here, never a runtime surprise at first allocation.
+    try:
+        from primebrick_core.sequence import parse_sequence_pattern
+
+        parse_sequence_pattern(decl["pattern"])
+    except ValueError as e:
+        raise TypeError(f"{where}: sequence pattern is invalid — {e}")
     step = decl.get("step", 1)
     if not isinstance(step, int) or isinstance(step, bool) or step == 0:
         raise TypeError(f"{where}: sequence step must be a non-zero int")
