@@ -86,11 +86,18 @@ class UnknownColumnErrorDal(Exception):
 # ─── entity meta model (executor-facing, declaration-order preserving) ─────
 
 class WriteColumn:
-    def __init__(self, name, pg_type="text", role=None, unique=False, key=False, field_secured=False, reason_of=None, unique_group=None, default_sql=None):
+    def __init__(self, name, pg_type="text", role=None, unique=False, key=False, field_secured=False, reason_of=None, unique_group=None, default_sql=None, seq_bound=None, length=None):
         self.name = name
         self.pg_type = pg_type
         self.role = role  # None|"id"|"uuid"|"created_at"|"created_by"|"updated_at"|"updated_by"|"version"|"deleted_at"|"deleted_by"
         self.unique = unique
+        # sequence binding (W-SEQNOW.1) — mirror of the reference resolved
+        # seqBound: {"pattern","step","start","tz?",…, "name", "uuid"} —
+        # name is `<table>.<sqlname>`, uuid the deterministic binding identity.
+        self.seq_bound = seq_bound
+        # varchar length — the rendered sequence value never exceeds the
+        # column capacity (typed refusal at claim time, never a PG truncation)
+        self.length = length
         # composite unique membership (W-UQCOMP.1) — {"name", "order"} when the
         # column joins a named group; bare unique columns form auto singles.
         self.unique_group = unique_group
@@ -227,7 +234,18 @@ def write_meta_from_decl(decl):
         # exactly like canonicalPgType in the reference; the runtime-plane
         # bigint FLAVOR is the int8 canonical, never the alias spelling
         pg_type = "int8" if role == "version" else c.pg_type
-        columns.append(WriteColumn(c.name, pg_type, role=role, unique=c.unique, key=c.key, field_secured=getattr(c, 'field_secured', False), reason_of=getattr(c, 'reason_of', None), unique_group=getattr(c, 'unique_group', None), default_sql=getattr(c, 'default_sql', None)))
+        # W-SEQNOW.1 — resolve the sequence binding exactly like the reference
+        # (entity-decorators.ts:1744-1746): the decl fact + derived identity
+        # `<table>.<sqlname>` + the deterministic uuid, known before the
+        # catalog row exists.
+        seq_bound = None
+        seq_decl = getattr(c, "sequence", None)
+        if seq_decl is not None:
+            from .meta_derivation import sequence_bound_uuid
+
+            bound_name = f"{decl.table}.{c.name}"
+            seq_bound = {**seq_decl, "name": bound_name, "uuid": sequence_bound_uuid(bound_name)}
+        columns.append(WriteColumn(c.name, pg_type, role=role, unique=c.unique, key=c.key, field_secured=getattr(c, 'field_secured', False), reason_of=getattr(c, 'reason_of', None), unique_group=getattr(c, 'unique_group', None), default_sql=getattr(c, 'default_sql', None), seq_bound=seq_bound, length=getattr(c, 'length', None)))
     # domain input excludes the entity handles — id/uuid are server-managed
     # identity, never writable domain data (reference behavior: uuid is the
     # @Key handle, stamped at insert, never part of the writable payload)
@@ -419,6 +437,29 @@ def _fle_execute_channel(conn):
 # ─── the write operations ───────────────────────────────────────────────────
 
 def execute_add(conn, meta: WriteEntityMeta, payload: dict, actor: str, *, fle_custody=None) -> dict:
+    """W-SEQNOW.1 — seq-bound columns force the transaction envelope exactly
+    like the reference (repository.ts:2183-2196): the counter claim and the
+    entity write are ONE atomic unit — a failing write rolls the range back,
+    no holes no doubles. psycopg transaction() nests as a SAVEPOINT inside a
+    caller's transaction — the same join-inline semantics as the reference
+    tx-bound path. Resolution mutates the payload copy BEFORE key derivation:
+    an omission-allocated column becomes a plain rendered literal, indistinct
+    from user input for everything downstream."""
+    payload = dict(payload)
+    seq_cols = [c for c in meta.columns if getattr(c, "seq_bound", None)]
+    prelim_keys = [k for k in payload.keys()]
+    _, prelim_secured = partition_secured_keys(meta, prelim_keys)
+    if not seq_cols and not prelim_secured:
+        return _execute_add_inner(conn, meta, payload, actor, fle_custody=fle_custody)
+    with conn.transaction():
+        if seq_cols:
+            from .sequence_runtime import resolve_seq_columns
+
+            resolve_seq_columns(conn, meta, payload, "create", actor)
+        return _execute_add_inner(conn, meta, payload, actor, fle_custody=fle_custody)
+
+
+def _execute_add_inner(conn, meta: WriteEntityMeta, payload: dict, actor: str, *, fle_custody=None) -> dict:
     keys = [k for k in payload.keys()]
     keys = [k for k in keys if meta.by_name(k) is None or meta.by_name(k).role != "id"]
 
@@ -552,12 +593,10 @@ def execute_add(conn, meta: WriteEntityMeta, payload: dict, actor: str, *, fle_c
     # placeholder translation: psycopg uses %s — the generator emits $n PG-native;
     # execution goes through the translation layer below.
     #
-    # FLE atomicity (piece 4 ratified): a secured write wraps base insert +
-    # key custody + ext upsert + audit in ONE transaction — never an orphan
-    # key of a failed write, never a row whose key never existed. Non-secured
-    # writes keep the legacy autocommit path untouched — zero regression
-    # surface for entities without secured columns.
-    tx = conn.transaction() if secured_names else _nullcontext()
+    # FLE atomicity (piece 4 ratified): the tx envelope is the wrapper's job
+    # now — seq-bound AND secured writes both force it there (W-SEQNOW.1);
+    # plain writes keep the legacy autocommit path — nullcontext, zero regression.
+    tx = _nullcontext()
     with tx:
         cur = _execute_pg(conn, sql, vals)
         rows = cur.fetchall()
@@ -650,6 +689,25 @@ def _preselect(conn, meta: WriteEntityMeta, uuid_value):
 
 
 def execute_update(conn, meta: WriteEntityMeta, payload: dict, actor: str, *, fle_custody=None) -> dict:
+    """W-SEQNOW.1 — same envelope as execute_add (reference repository.ts
+    :3509-3526): seq directives on update reallocate explicitly in-transaction;
+    absent seq columns never re-allocate; raw literals are rejected before any
+    write. Resolution mutates the payload copy before field derivation."""
+    payload = dict(payload)
+    seq_cols = [c for c in meta.columns if getattr(c, "seq_bound", None)]
+    prelim_remaining = {k: v for k, v in payload.items() if k not in ("uuid", "version")}
+    _, prelim_secured = partition_secured_keys(meta, [k for k in prelim_remaining])
+    if not seq_cols and not prelim_secured:
+        return _execute_update_inner(conn, meta, payload, actor, fle_custody=fle_custody)
+    with conn.transaction():
+        if seq_cols:
+            from .sequence_runtime import resolve_seq_columns
+
+            resolve_seq_columns(conn, meta, payload, "update", actor)
+        return _execute_update_inner(conn, meta, payload, actor, fle_custody=fle_custody)
+
+
+def _execute_update_inner(conn, meta: WriteEntityMeta, payload: dict, actor: str, *, fle_custody=None) -> dict:
     expected_version = _extract_version(meta, payload)
     uuid_value = payload.get("uuid")
 
@@ -774,10 +832,9 @@ def execute_update(conn, meta: WriteEntityMeta, payload: dict, actor: str, *, fl
         "SELECT * FROM upd"
     )
 
-    # FLE atomicity: same envelope as execute_add — base update + key custody
-    # + ext upsert + audit commit in ONE transaction; non-secured writes keep
-    # the legacy autocommit path untouched.
-    tx = conn.transaction() if secured_names else _nullcontext()
+    # the tx envelope is the wrapper's job now (seq/secured both force it) —
+    # plain writes keep the legacy autocommit path, zero regression.
+    tx = _nullcontext()
     with tx:
         cur = _execute_pg(conn, sql, vals)
         rows = cur.fetchall()
@@ -1260,6 +1317,14 @@ def execute_add_many(conn, meta: WriteEntityMeta, rows: list, actor: str, *, fle
     keys = list(first.keys())
     keys = [k for k in keys if meta.by_name(k) is None or meta.by_name(k).role != "id"]
 
+    # W-SEQNOW.1 — mirror of repository.ts:4721-4724: a seq-bound column
+    # always resolves to a literal on create, so it joins the key set even
+    # when every row omitted it (the resolution fills every row in-tx).
+    seq_cols = [c for c in meta.columns if getattr(c, "seq_bound", None)]
+    for c in seq_cols:
+        if c.name not in keys:
+            keys.append(c.name)
+
     # uuid — divergence-fix defaulting + v7 guard, in the key set always
     uuid_col = meta.col("uuid")
     secured_names_all = [c.name for c in meta.columns if getattr(c, "field_secured", False)]
@@ -1325,6 +1390,15 @@ def execute_add_many(conn, meta: WriteEntityMeta, rows: list, actor: str, *, fle
     tx = _BulkTx(conn, timeout_ms)
     tx.__enter__()
     try:
+        # W-SEQNOW.1 — seq-bound columns resolve INSIDE this transaction
+        # (mirror of repository.ts:4771-4775): every row gets a rendered
+        # literal before the temp-table payload is staged; one contiguous
+        # counter claim covers the whole group.
+        if seq_cols:
+            from .sequence_runtime import resolve_seq_rows
+
+            resolve_seq_rows(conn, meta, rows, actor, "create")
+
         # 1. temp table — column types derive FROM THE REAL TABLE (the
         #    runtime meta does not resolve pg types; re-deriving them here
         #    would silently degrade to text — uuid = text join errors).
