@@ -1248,8 +1248,16 @@ def execute_add_many(conn, meta: WriteEntityMeta, rows: list, actor: str, *, fle
         return {"received": 0, "affected": 0}
 
     # ── key derivation — first row's present keys, pk identity excluded ───
+    # Reference-faithful (repository.ts:4703): `Object.keys(first)` filtered
+    # on `!== undefined` — an explicitly-NULL value IS a present key in the
+    # reference contract. Python's None conflates undefined/null, and a dict
+    # key physically present IS the undefined-filtered survivor: filtering
+    # on `is not None` here silently DROPPED the key from the whole staged
+    # batch, corrupting sibling rows carrying real values (measured live in
+    # the W-UQCOMP.1 prova del 9: partition_key 'wh-1' physically landed
+    # NULL when the first row carried None — silent write corruption).
     first = rows[0]
-    keys = [k for k in first.keys() if first.get(k) is not None]
+    keys = list(first.keys())
     keys = [k for k in keys if meta.by_name(k) is None or meta.by_name(k).role != "id"]
 
     # uuid — divergence-fix defaulting + v7 guard, in the key set always
