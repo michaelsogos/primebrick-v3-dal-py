@@ -78,14 +78,26 @@ class MultipleRowsErrorDal(Exception):
     code = "MULTIPLE_ROWS"
 
 
+class UnknownColumnErrorDal(Exception):
+    js_name = "UnknownColumnError"
+    code = "UNKNOWN_COLUMN"
+
+
 # ─── entity meta model (executor-facing, declaration-order preserving) ─────
 
 class WriteColumn:
-    def __init__(self, name, pg_type="text", role=None, unique=False, key=False, field_secured=False, reason_of=None):
+    def __init__(self, name, pg_type="text", role=None, unique=False, key=False, field_secured=False, reason_of=None, unique_group=None, default_sql=None):
         self.name = name
         self.pg_type = pg_type
         self.role = role  # None|"id"|"uuid"|"created_at"|"created_by"|"updated_at"|"updated_by"|"version"|"deleted_at"|"deleted_by"
         self.unique = unique
+        # composite unique membership (W-UQCOMP.1) — {"name", "order"} when the
+        # column joins a named group; bare unique columns form auto singles.
+        self.unique_group = unique_group
+        # physical DEFAULT expression — conflict detection composes the
+        # attempted value of omitted columns from constant literals only
+        # (volatile/DB-generated defaults skip the group, mirror-shaped).
+        self.default_sql = default_sql
         self.key = key
         # FLE born-secured (W-FLE.3) — mirror of the reference @FieldSecured:
         # the column physically lives in the <table>_pii extension, never in
@@ -101,7 +113,7 @@ class WriteEntityMeta:
     """Declaration-order column inventory with audit roles — the python
     mirror of the reference persistence meta for the write path."""
 
-    def __init__(self, entity_class, table, schema, columns, domain_order, audit_trail=True, reason_vocabulary_of=None):
+    def __init__(self, entity_class, table, schema, columns, domain_order, audit_trail=True, reason_vocabulary_of=None, unique_indexes=None):
         self.entity_class = entity_class
         self.table = table
         self.schema = schema
@@ -117,6 +129,31 @@ class WriteEntityMeta:
         # conformance write-path entity carries the trail); the decl
         # derivation propagates the declared fact instead.
         self.audit_trail = audit_trail
+        # named unique-index specs (W-UQCOMP.1) — {name: {nulls_not_distinct,
+        # where, alive_only}} qualifying the composite groups; None/empty =
+        # default contract everywhere.
+        self.unique_indexes = unique_indexes or {}
+
+    def unique_conflict_groups(self):
+        """Mirror of the reference uniqueConflictGroups
+        (repository.ts:2485-2508): named composite groups ordered by member
+        order, bare-unique columns as auto single groups named after the
+        column sqlName (byte-stable regression — the singles report exactly
+        what the pre-composite plane reported)."""
+        groups = []
+        named = {}
+        for c in self.columns:
+            if not c.unique:
+                continue
+            if getattr(c, "unique_group", None):
+                ug = c.unique_group
+                named.setdefault(ug["name"], []).append((ug["order"], c))
+            else:
+                groups.append({"name": c.name, "cols": [c]})
+        for name, members in named.items():
+            members.sort(key=lambda x: x[0])
+            groups.append({"name": name, "cols": [c for _o, c in members]})
+        return groups
 
     @property
     def qualified(self):
@@ -190,7 +227,7 @@ def write_meta_from_decl(decl):
         # exactly like canonicalPgType in the reference; the runtime-plane
         # bigint FLAVOR is the int8 canonical, never the alias spelling
         pg_type = "int8" if role == "version" else c.pg_type
-        columns.append(WriteColumn(c.name, pg_type, role=role, unique=c.unique, key=c.key, field_secured=getattr(c, 'field_secured', False), reason_of=getattr(c, 'reason_of', None)))
+        columns.append(WriteColumn(c.name, pg_type, role=role, unique=c.unique, key=c.key, field_secured=getattr(c, 'field_secured', False), reason_of=getattr(c, 'reason_of', None), unique_group=getattr(c, 'unique_group', None), default_sql=getattr(c, 'default_sql', None)))
     # domain input excludes the entity handles — id/uuid are server-managed
     # identity, never writable domain data (reference behavior: uuid is the
     # @Key handle, stamped at insert, never part of the writable payload)
@@ -203,6 +240,7 @@ def write_meta_from_decl(decl):
         [c.name for c in decl.domain_columns if c.name not in handles],
         audit_trail=getattr(decl, "audit_trail", False),
         reason_vocabulary_of=getattr(decl, "reason_vocabulary_of", None),
+        unique_indexes=getattr(decl, "unique_indexes", None),
     )
 
 
@@ -446,8 +484,21 @@ def execute_add(conn, meta: WriteEntityMeta, payload: dict, actor: str, *, fle_c
         f'INSERT INTO {meta.qualified} ({", ".join(cols_sql)}) VALUES ({", ".join(params)})'
     )
 
-    unique_cols = [c for c in meta.unique_domain if c.name in attempted]
-    if not unique_cols:
+    # W-UQCOMP.1 — group-shaped conflict domain in the single plane too:
+    # composite identities AND their members; bare singles keep the exact
+    # byte-frozen predicate shape (t.x IS NOT DISTINCT FROM $n AND $n::text
+    # IS NOT NULL) — the write-path golden measures this text.
+    groups = meta.unique_conflict_groups()
+    group_preds = []
+    for g in groups:
+        def _ref(c, _att=attempted):
+            return _att.get(c.name)
+
+        pred, refs = _uq_group_predicate(meta, g, _ref, null_guard_cast="::text")
+        if pred is None:
+            continue
+        group_preds.append((g, pred, refs))
+    if not group_preds:
         sql = f"{insert_sql}\n  RETURNING {returning}"
         reporting = False
     else:
@@ -455,14 +506,13 @@ def execute_add(conn, meta: WriteEntityMeta, payload: dict, actor: str, *, fle_c
         whens_c = []
         whens_k = []
         preds = []
-        for c in unique_cols:
-            ref = attempted[c.name]
-            pred = f'(t."{c.name}" IS NOT DISTINCT FROM {ref} AND {ref}::text IS NOT NULL)'
-            whens_c.append(f"WHEN {pred} THEN '{c.name}'")
+        for g, pred, refs in group_preds:
+            whens_c.append(f"WHEN {pred} THEN '{g['name']}'")
             # params inside jsonb_build_object are polymorphic — psycopg sends
             # str as unknown-type and inference fails there; explicit ::text
             # reproduces the reference jsonb output exactly (divergence seam)
-            whens_k.append(f"WHEN {pred} THEN jsonb_build_object('{c.name}', {ref}::text)")
+            keys_obj = ", ".join(f"'{cn}', {cr}::text" for cn, cr in refs.items())
+            whens_k.append(f"WHEN {pred} THEN jsonb_build_object({keys_obj})")
             preds.append(pred)
         cases = [
             "         CASE " + " ".join(whens_c) + " END AS c_constraint",
@@ -1096,7 +1146,69 @@ def _is_uuid_v7(value) -> bool:
     return value[14] == "7"
 
 
-def execute_add_many(conn, meta: WriteEntityMeta, rows: list, actor: str, *, fle_custody=None, timeout_ms=None) -> dict:
+def _constant_default_sql(default_sql):
+    """Mirror of the reference constantDefaultSql — the literal usable as the
+    attempted value when the payload omits the column. Conservative shape:
+    single-quoted strings, numeric literals, true/false. Anything volatile or
+    functional (clock_timestamp(), uuidv7(), expressions) is NOT a constant —
+    the group becomes unbindable exactly like the reference volatile skip."""
+    if default_sql is None:
+        return None
+    t = default_sql.strip()
+    import re as _re
+
+    if _re.match(r"^'[^']*'$", t):
+        return t
+    if _re.match(r"^-?\d+(\.\d+)?$", t):
+        return t
+    if t.lower() in ("true", "false"):
+        return t
+    return None
+
+
+def _uq_group_predicate(meta, group, ref_for, null_guard_cast=None):
+    """The AND predicate for one unique group — mirror of the reference
+    bulkConflictPredicates member composition (repository.ts:3014-3044).
+
+    ref_for(col) → the attempted-value sql ref when the column rides the
+    payload (a bound placeholder in the single plane, tmp."col" in bulk),
+    else None. Omitted members compose from a constant default literal or
+    read as NULL — NULLS DISTINCT (the default) makes a NULL attempted member
+    never conflict, so the whole group is unbindable; nulls_not_distinct
+    groups keep the pure IS NOT DISTINCT FROM form. Groups touching volatile
+    or non-constant-default omissions skip entirely (mirror-shaped).
+    null_guard_cast: optional cast appended to the ref inside the IS NOT NULL
+    guard — the single plane's byte-frozen `::text` shape.
+
+    Returns (predicate_sql, member_refs) or (None, None) when unbindable —
+    member_refs {col_name: ref} feeds the keys jsonb composition."""
+    spec = meta.unique_indexes.get(group["name"]) or {}
+    nnd = bool(spec.get("nulls_not_distinct"))
+    terms = []
+    refs = {}
+    for c in group["cols"]:
+        ref = ref_for(c)
+        if ref is None:
+            if getattr(c, "default_sql", None) is not None:
+                lit = _constant_default_sql(c.default_sql)
+                if lit is None:
+                    return None, None  # non-constant default — volatile skip, mirror-shaped
+                ref = lit
+            else:
+                ref = "NULL"
+        if ref == "NULL" and not nnd:
+            return None, None
+        refs[c.name] = ref
+        q = chr(34)
+        if nnd:
+            terms.append(f"t.{q}{c.name}{q} IS NOT DISTINCT FROM {ref}")
+        else:
+            guard_ref = f"{ref}{null_guard_cast}" if null_guard_cast and ref != "NULL" else ref
+            terms.append(f"(t.{q}{c.name}{q} IS NOT DISTINCT FROM {ref} AND {guard_ref} IS NOT NULL)")
+    return " AND ".join(terms), refs
+
+
+def execute_add_many(conn, meta: WriteEntityMeta, rows: list, actor: str, *, fle_custody=None, timeout_ms=None, conflict_keys=None) -> dict:
     """Bulk insert — byte-faithful port of the reference addMany
     (repository.ts:4623-4905) for the unique domain python can declare
     today (single-column uniques — composite groups ride the matchBy
@@ -1248,29 +1360,49 @@ def execute_add_many(conn, meta: WriteEntityMeta, rows: list, actor: str, *, fle
             _execute_pg(conn, f'INSERT INTO "{tmp_name}" ({tmp_cols_sql}) VALUES {", ".join(tuples)}', values)
             tx.assert_alive("addMany")
 
-        # 3. conflict detection — one set-based join over the unique domain;
-        #    a single pg_raise aborts the transaction carrying the total
-        #    count plus up to 10 offenders in DETAIL. ERR04 = at least one
-        #    conflict on a live row; ERR05 only when every conflict hits a
-        #    soft-deleted row. Composite groups ride the matchBy frontier —
-        #    python today declares single-column uniques only.
-        unique_cols = [c for c in meta.unique_domain if c.name in base_keys]
-        if unique_cols:
-            preds = []
-            whens_c = []
-            whens_k = []
-            for c in unique_cols:
-                ref = f"tmp.{q}{c.name}{q}"
-                pred = f'(t.{q}{c.name}{q} IS NOT DISTINCT FROM {ref} AND {ref} IS NOT NULL)'
-                preds.append(pred)
-                whens_c.append(f"WHEN {pred} THEN '{c.name}'")
-                whens_k.append(f"WHEN {pred} THEN jsonb_build_object('{c.name}', {ref}::text)")
+        # 3. conflict detection — one set-based join over the unique domain.
+        #    W-UQCOMP.1: the domain is GROUP-SHAPED (mirror of the reference
+        #    bulkConflictPredicates) — composite identities AND their members,
+        #    bare singles keep the byte-stable auto-group shape. NULLS DISTINCT
+        #    by default (an attempted NULL member never conflicts);
+        #    nulls_not_distinct specs conflict on NULL pairs. conflictKeys
+        #    narrows the checked groups to the exact member-set match.
+        groups = meta.unique_conflict_groups()
+        if conflict_keys is not None:
+            wanted = set()
+            for pk in conflict_keys:
+                if meta.by_name(pk) is None:
+                    raise UnknownColumnErrorDal(f"addMany: conflictKeys — unknown column/property {pk}")
+                wanted.add(pk)
+            groups = [g for g in groups if len(g["cols"]) == len(wanted) and all(c.name in wanted for c in g["cols"])]
+            if len(groups) == 0:
+                raise ValidationErrorDal(
+                    f"addMany: conflictKeys [{', '.join(conflict_keys)}] match no unique constraint on {meta.entity_class}"
+                )
+        q_ = chr(34)
+        preds = []
+        whens_c = []
+        whens_k = []
+        for g in groups:
+            # payload members reference the temp table; omitted members
+            # compose inside the predicate builder (constant default / NULL).
+            def _ref(c, _base=set(base_keys), _q=q_):
+                return f"tmp.{_q}{c.name}{_q}" if c.name in _base else None
+
+            pred, refs = _uq_group_predicate(meta, g, _ref)
+            if pred is None:
+                continue
+            preds.append(pred if len(g["cols"]) == 1 else f"({pred})")
+            whens_c.append(f"WHEN {pred} THEN '{g['name']}'")
+            keys_obj = ", ".join(f"'{cn}', {cr}::text" for cn, cr in refs.items())
+            whens_k.append(f"WHEN {pred} THEN jsonb_build_object({keys_obj})")
+        if preds:
             join_or = "\n        OR ".join(preds)
             constraint_case = " ".join(whens_c)
             keys_case = " ".join(whens_k)
             deleted_sel = 't."deleted_at"' if meta.col("deleted_at") is not None else "NULL"
             uuid_sel = 't."uuid"' if uuid_col is not None else "NULL"
-            tmp_uuid_sel = f'tmp.{q}uuid{q}' if uuid_col is not None and "uuid" in all_keys else "NULL"
+            tmp_uuid_sel = f'tmp.{q_}uuid{q_}' if uuid_col is not None and "uuid" in all_keys else "NULL"
             conflict_sql = f"""WITH conf AS (
   SELECT {uuid_sel} AS c_uuid, {tmp_uuid_sel} AS c_input_uuid,
          {deleted_sel} AS c_deleted_at,
