@@ -140,6 +140,16 @@ def with_column_constraints(meta, entity):
     cls = persistence.entity_class
     phys_by_key = {c.name: c for c in persistence.columns}
 
+    # `@IanaOf` class bindings — instant column name → zone column name
+    # (inverted at derivation: the binding is authored on the ZONE column,
+    # the served `datetime_iana_toggle` derives on the INSTANT column).
+    # Hand-authoring the toggle anywhere is drift — the class owns the
+    # binding (column-constraints.ts:125-131).
+    iana_zone_by_instant = {}
+    for phys in persistence.columns:
+        if getattr(phys, "iana_of", None) is not None:
+            iana_zone_by_instant[phys.iana_of] = phys.name
+
     # hidden:true is the ONLY authored opt-out — suppressed entirely
     hidden_keys = {c["key"] for c in meta.get("columns", []) if c.get("hidden") is True}
 
@@ -199,6 +209,11 @@ def with_column_constraints(meta, entity):
             out["write_once"] = True
         if getattr(phys, "write_mode", None) == "only":
             out["write_only"] = True
+        # `@IanaOf` partner — the pair binding is a class fact like the seq
+        # binding: the instant column's served meta carries the toggle naming
+        # its zone column; never authored by hand (column-constraints.ts:199).
+        if col["key"] in iana_zone_by_instant:
+            out["datetime_iana_toggle"] = {"record_iana_field": iana_zone_by_instant[col["key"]]}
         return out
 
     def with_audit_order(col):
@@ -235,6 +250,23 @@ def with_column_constraints(meta, entity):
             raise Error(
                 f'withColumnConstraints[{cls}]: column "{col["key"]}" restates derived prop(s) {", ".join(restated)} — '
                 "the entity class is the source; remove the authored value(s)"
+            )
+        # @IanaOf — same ownership shape as the write-mode lifecycle: the
+        # pair binding lives on the entity class and datetime_iana_toggle is
+        # always derived on the instant partner. Authored on the bound
+        # instant it is a restatement; authored anywhere else it is a
+        # binding-less contract — both are construction errors
+        # (column-constraints.ts:712-722).
+        if col["key"] in iana_zone_by_instant:
+            if col.get("datetime_iana_toggle") is not None:
+                raise Error(
+                    f'withColumnConstraints[{cls}]: column "{col["key"]}" authors datetime_iana_toggle on a @IanaOf-bound column — '
+                    f'the binding derives it ("{iana_zone_by_instant[col["key"]]}"); drop the authored value'
+                )
+        elif col.get("datetime_iana_toggle") is not None:
+            raise Error(
+                f'withColumnConstraints[{cls}]: column "{col["key"]}" authors datetime_iana_toggle '
+                "without @IanaOf on the entity class — the class owns the binding"
             )
         # the surrogate PK is join plumbing — never part of the wire contract
         if col["key"] == "id" and col["key"] != meta.get("uid"):
