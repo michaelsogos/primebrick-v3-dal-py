@@ -291,7 +291,7 @@ class EntityService:
     list surface alone, growing per wave exactly like the reference."""
 
     def __init__(self, conn, entity, meta, actor, *, fle_custody=None, event_port=None, entity_api_name=None,
-                 display=None, _write_lock=None, _event_buffer=None):
+                 display=None, cache_integration=None, _write_lock=None, _event_buffer=None):
         self.conn = conn
         self.entity = entity
         self.meta = meta or {}
@@ -335,6 +335,14 @@ class EntityService:
         # (sdk-py wire_entity_events), never here.
         self._event_port = event_port
         self._entity_api_name = entity_api_name
+        # ── cache plane (W-CACHE.2) — the construction-injected integration
+        # adapter (sdk-side primebrick_sdk.cache.EntityCacheIntegration),
+        # same leaf doctrine as fle_custody: the service consumes the small
+        # protocol (populate/invalidate/conflict_evict) and never imports
+        # the implementation. None = zero-cost absence — undecorated
+        # entities and redis-less processes pass through untouched (the
+        # opt-in ratified contract).
+        self._cache = cache_integration
         # The write lock serializes physical writes on the shared connection —
         # one psycopg connection IS the brick doctrine, but psycopg serializes
         # only individual statements: without this lock a plain write from
@@ -1318,6 +1326,11 @@ class EntityService:
                 raise NotFoundErrorDal(f"No {self.entity.table} found with uuid {uuid}")
             return None
         row = rows[0]
+        if self._cache is not None:
+            # fire-and-forget populate — the pre-decrypt row, never awaited,
+            # never propagated (the same operation the with_cache wrapper
+            # performs on its miss path, one shared implementation).
+            self._cache.populate(row)
         self._decrypt_secured_rows([row])
         # piece-5 app-side display composition (W-REFJOIN) — same edge as the
         # list path: secured-template refs resolve in memory after decryption.
@@ -1414,7 +1427,14 @@ class EntityService:
             before = self._fetch_full_row(uuid)
             payload = dict(body or {})
             payload["uuid"] = uuid
-            row = execute_update(self.conn, self._write_meta, payload, resolved, fle_custody=self._fle_custody)
+            try:
+                row = execute_update(self.conn, self._write_meta, payload, resolved, fle_custody=self._fle_custody)
+            except Exception as exc:
+                if self._cache is not None:
+                    self._cache.conflict_evict(exc, str(uuid))
+                raise
+            if self._cache is not None:
+                self._cache.invalidate()
             after = self._fetch_full_row(uuid)
             self._emit_write_event(
                 action="update", uuid_value=uuid, actor=resolved,
@@ -1429,7 +1449,14 @@ class EntityService:
             evaluate_reason_anti_orphan(self.conn, self._write_meta, [uuid])
             reasons = evaluate_reason_mandates(self.conn, self._write_meta, "delete", reasons)
             payload = {"uuid": uuid, "version": version, "reasons": reasons}
-            row = execute_delete(self.conn, self._write_meta, payload, resolved)
+            try:
+                row = execute_delete(self.conn, self._write_meta, payload, resolved)
+            except Exception as exc:
+                if self._cache is not None:
+                    self._cache.conflict_evict(exc, str(uuid))
+                raise
+            if self._cache is not None:
+                self._cache.invalidate()
             after = self._fetch_full_row(uuid)
             self._emit_write_event(
                 action="delete", uuid_value=uuid, actor=resolved,
@@ -1443,7 +1470,14 @@ class EntityService:
             before = self._fetch_full_row(uuid)
             reasons = evaluate_reason_mandates(self.conn, self._write_meta, "restore", reasons)
             payload = {"uuid": uuid, "version": version, "reasons": reasons}
-            row = execute_restore(self.conn, self._write_meta, payload, resolved)
+            try:
+                row = execute_restore(self.conn, self._write_meta, payload, resolved)
+            except Exception as exc:
+                if self._cache is not None:
+                    self._cache.conflict_evict(exc, str(uuid))
+                raise
+            if self._cache is not None:
+                self._cache.invalidate()
             after = self._fetch_full_row(uuid)
             self._emit_write_event(
                 action="restore", uuid_value=uuid, actor=resolved,
@@ -1496,7 +1530,14 @@ class EntityService:
             resolved = self._resolve_actor(actor)
             evaluate_reason_anti_orphan(self.conn, self._write_meta, [it.get("uuid") for it in items if isinstance(it, dict)])
             reasons = evaluate_reason_mandates(self.conn, self._write_meta, "delete", reasons)
-            result = execute_delete_many(self.conn, self._write_meta, items, resolved, timeout_ms=timeout_ms, reasons=reasons)
+            try:
+                result = execute_delete_many(self.conn, self._write_meta, items, resolved, timeout_ms=timeout_ms, reasons=reasons)
+            except Exception as exc:
+                if self._cache is not None:
+                    self._cache.conflict_evict(exc, None)
+                raise
+            if self._cache is not None:
+                self._cache.invalidate()
             uuids = [str(it["uuid"]) for it in items if it.get("uuid")]
             if result["affected"] > 0 and uuids:
                 entities = {"batch": new_uuid_v7(), "uuids": uuids}
@@ -1521,7 +1562,14 @@ class EntityService:
         with self._write_lock:
             resolved = self._resolve_actor(actor)
             reasons = evaluate_reason_mandates(self.conn, self._write_meta, "restore", reasons)
-            result = execute_restore_many(self.conn, self._write_meta, items, resolved, timeout_ms=timeout_ms, reasons=reasons)
+            try:
+                result = execute_restore_many(self.conn, self._write_meta, items, resolved, timeout_ms=timeout_ms, reasons=reasons)
+            except Exception as exc:
+                if self._cache is not None:
+                    self._cache.conflict_evict(exc, None)
+                raise
+            if self._cache is not None:
+                self._cache.invalidate()
             uuids = [str(it["uuid"]) for it in items if it.get("uuid")]
             if result["affected"] > 0 and uuids:
                 entities = {"batch": new_uuid_v7(), "uuids": uuids}
@@ -1550,10 +1598,17 @@ class EntityService:
             return {"received": 0, "affected": 0}
         with self._write_lock:
             resolved = self._resolve_actor(actor)
-            result = execute_update_many(
-                self.conn, self._write_meta, items, resolved,
-                fle_custody=self._fle_custody, timeout_ms=timeout_ms,
-            )
+            try:
+                result = execute_update_many(
+                    self.conn, self._write_meta, items, resolved,
+                    fle_custody=self._fle_custody, timeout_ms=timeout_ms,
+                )
+            except Exception as exc:
+                if self._cache is not None:
+                    self._cache.conflict_evict(exc, None)
+                raise
+            if self._cache is not None:
+                self._cache.invalidate()
             uuids = [str(it["uuid"]) for it in items if it.get("uuid")]
             if result["received"] > 0 and uuids:
                 entities = {"batch": new_uuid_v7(), "uuids": uuids}
@@ -1584,7 +1639,14 @@ class EntityService:
             resolved = self._resolve_actor(actor)
             before = self._fetch_full_row(uuid)
             evaluate_reason_anti_orphan(self.conn, self._write_meta, [uuid])
-            row = execute_hard_delete(self.conn, self._write_meta, {"uuid": uuid, "version": version}, resolved)
+            try:
+                row = execute_hard_delete(self.conn, self._write_meta, {"uuid": uuid, "version": version}, resolved)
+            except Exception as exc:
+                if self._cache is not None:
+                    self._cache.conflict_evict(exc, str(uuid))
+                raise
+            if self._cache is not None:
+                self._cache.invalidate()
             delta = {k: {"old": v, "new": None} for k, v in (before or {}).items()} or None
             self._emit_write_event(
                 action="purge", uuid_value=uuid, actor=resolved,
@@ -1763,7 +1825,7 @@ def _svc_resolution_sql(col_ref):
     return name_sql, match_sql
 
 
-def make_entity_service(conn, entity=None, meta=None, actor=None, schema=None, *, fle_custody=None, event_port=None, entity_api_name=None, display=None):
+def make_entity_service(conn, entity=None, meta=None, actor=None, schema=None, *, fle_custody=None, event_port=None, entity_api_name=None, display=None, cache_integration=None):
     """The composition factory — mirror of `dal.entityService(cfg)`. The python
     port takes the raw psycopg connection directly (the testee owns search_path
     and lifecycle); entity + meta are mandatory construction facts — without
@@ -1784,4 +1846,5 @@ def make_entity_service(conn, entity=None, meta=None, actor=None, schema=None, *
     return EntityService(
         conn, entity, meta, actor or (lambda: "system"),
         fle_custody=fle_custody, event_port=event_port, entity_api_name=entity_api_name, display=display,
+        cache_integration=cache_integration,
     )
