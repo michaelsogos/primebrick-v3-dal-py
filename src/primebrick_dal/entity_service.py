@@ -291,11 +291,34 @@ class EntityService:
     list surface alone, growing per wave exactly like the reference."""
 
     def __init__(self, conn, entity, meta, actor, *, fle_custody=None, event_port=None, entity_api_name=None,
-                 _write_lock=None, _event_buffer=None):
+                 display=None, _write_lock=None, _event_buffer=None):
         self.conn = conn
         self.entity = entity
         self.meta = meta or {}
         self.actor = actor
+        # ── ref-display registration (W-REFJOIN — mirror of entity-service.ts:793
+        # registerEntityService at construction) — every service self-registers
+        # under its served api name so domain @Ref joins resolve their target's
+        # decl + display template from the process-global map. The explicit
+        # entity_api_name (the brick's served truth) wins; the derived-from-class
+        # name is the reference-convention fallback. Re-registration (tx clones)
+        # is idempotent by construction — same facts, never a downgrade.
+        self._display = display
+        if display is not None:
+            # construction-time validation — mirror of the reference selfDisplaySql
+            # render (entity-service.ts:947): an unknown ${key} is a typed
+            # ValidationError HERE, never a runtime 42703 on some later read.
+            # The rendered SQL itself feeds the clone self-join — a surface
+            # python grows with the clone-read wave (ledgered scope boundary);
+            # the validation semantics are the construction contract already.
+            from .display_template import render_display_template
+            render_display_template(display, entity, "clone_src")
+        from .entity_registry import register_entity_service
+        # ONE registration under the served truth: the explicit api name when
+        # the composition carries it (the brick's wire name — exactly what a
+        # brick author's ref_entity strings reference), the derived-from-class
+        # convention otherwise (the reference-only path, byte-exact).
+        register_entity_service(entity, display, key=entity_api_name)
         # FLE custody port (W-FLE.3) — injected at bootstrap exactly like the
         # reference Repository: the service is a leaf and never imports the
         # custody implementation; entities without secured columns never
@@ -518,6 +541,127 @@ class EntityService:
                 pg_type_by_key[c.name] = normalize_pg_type(getattr(c, "pg_type", None) or getattr(c, "inferred_pg_type", None) or "") or None
         deserialize_secured_scalars_in_place(rows, keys, pg_type_by_key)
 
+    # ── piece-5 app-side display composition (W-REFJOIN) ────────────────────
+
+    def _decrypt_entity_secured_rows(self, tdecl, rows):
+        """Decrypt ciphertext secured values of rows belonging to ANY entity in
+        this schema — the generalized shape of _decrypt_secured_rows (mirror of
+        entity-service.ts decryptEntitySecuredRows): same custody port, same
+        fail-closed edge, parameterized on the foreign entity's decl."""
+        if not rows:
+            return
+        keys = [c.name for c in tdecl.columns if getattr(c, "field_secured", False)]
+        if not keys:
+            return
+        from .field_read_path import (
+            deserialize_secured_scalars_in_place,
+            open_rows_secured_in_place,
+            row_carries_ciphertext,
+        )
+        if not any(row_carries_ciphertext(r, keys) for r in rows):
+            return
+        if self._fle_custody is None:
+            from .field_write_path import FleCustodyNotConfiguredError
+            raise FleCustodyNotConfiguredError(
+                f"FLE read-path: {tdecl.entity_class} rows carry ciphertext but no custody port is configured "
+                "— ciphertext must never reach the wire"
+            )
+
+        def execute(sql, params):
+            cur = self.conn.execute(sql, params)
+            return cur.fetchall() if cur.description else []
+
+        open_rows_secured_in_place(
+            schema=tdecl.schema,
+            rows=rows,
+            secured_prop_keys=keys,
+            custody=self._fle_custody,
+            execute=execute,
+        )
+        from .query_plane import normalize_pg_type
+        pg_type_by_key = {}
+        for c in tdecl.columns:
+            if getattr(c, "field_secured", False):
+                pg_type_by_key[c.name] = normalize_pg_type(getattr(c, "pg_type", None) or getattr(c, "inferred_pg_type", None) or "") or None
+        deserialize_secured_scalars_in_place(rows, keys, pg_type_by_key)
+
+    def _resolve_secured_display_names(self, rows, secured_displays):
+        """Display-name composition for templates referencing secured columns
+        (piece 5 ratified, mirror of entity-service.ts resolveSecuredDisplayNames
+        lines 1255-1315): the SQL joins are dropped at construction for these
+        displays — ciphertext can never SQL-render — so the referenced rows are
+        batch-fetched here (ONE IN query per display surface per page),
+        decrypted at the same edge and the template materializes in memory.
+        Fallback parity with the SQL COALESCE: unresolved references render
+        the raw key. Null refs carry NO key at all — the reference `continue`
+        verbatim, never an assignment."""
+        if not rows or not secured_displays:
+            return
+        from .display_template import display_template_keys, materialize_display_template
+
+        for d in secured_displays:
+            tdecl = d["target_decl"]
+            tuid = d["target_uid"]
+            template = d["template"]
+            ref_col = d["column"]
+            display_as = d["display_as"]
+            refs = []
+            seen = set()
+            for r in rows:
+                v = r.get(ref_col)
+                if v is None or str(v) == "":
+                    continue
+                sv = str(v)
+                if sv not in seen:
+                    seen.add(sv)
+                    refs.append(v)
+            if not refs:
+                continue
+            # batch fetch — uid + every template token; secured tokens project
+            # ciphertext-shaped from the ext join exactly like the service's own
+            # read path (the base table physically cannot carry them).
+            keys = display_template_keys(template)
+            secured_cols = {c.name for c in tdecl.columns if getattr(c, "field_secured", False)}
+            tcols = {c.name: c for c in tdecl.columns}
+            base = f"{quote_ident(tdecl.schema)}.{quote_ident(tdecl.table)}"
+            select_parts = [f"{base}.{quote_ident(tuid)}"]
+            needs_ext = False
+            for k in keys:
+                if k not in tcols:
+                    continue  # validated at target construction — defensive only
+                if k in secured_cols:
+                    select_parts.append(f"__fle.{quote_ident(k)}")
+                    needs_ext = True
+                else:
+                    select_parts.append(f"{base}.{quote_ident(k)}")
+            join_clause = ""
+            if needs_ext:
+                join_clause = (
+                    f" LEFT JOIN {quote_ident(tdecl.schema)}.{quote_ident(tdecl.table + '_pii')} __fle"
+                    f" ON __fle.{quote_ident('entity_uuid')} = {base}.{quote_ident('uuid')}"
+                )
+            placeholders = ", ".join(["%s"] * len(refs))
+            sql = (
+                f"SELECT {', '.join(select_parts)} FROM {base}{join_clause}"
+                f" WHERE {base}.{quote_ident(tuid)} IN ({placeholders})"
+            )
+            cur = self.conn.cursor()
+            try:
+                cur.execute(sql, refs)
+                cols_meta = [d2.name if hasattr(d2, "name") else d2[0] for d2 in cur.description]
+                fetched = [{k2: v2 for k2, v2 in zip(cols_meta, tup)} for tup in cur.fetchall()]
+            finally:
+                cur.close()
+            self._decrypt_entity_secured_rows(tdecl, fetched)
+            by_uid = {str(r2[tuid]): r2 for r2 in fetched}
+            for row in rows:
+                ref = row.get(ref_col)
+                if ref is None or str(ref) == "":
+                    continue  # the reference `continue` verbatim — no key for null refs
+                src = by_uid.get(str(ref))
+                name = materialize_display_template(template, src) if src is not None else None
+                row[display_as] = name if name is not None else str(ref)
+
         # ── coercion guards — byte-exact wire messages (entity-service.ts:1572) ──
 
     def _coerce_positive_int(self, v, name, fallback):
@@ -643,10 +787,19 @@ class EntityService:
 
     # ── search — entity-service.ts buildListFilters search branch ───────────
 
-    def _build_search_filter(self, q):
+    def _build_search_filter(self, q, ref_shape=None):
         search = q.get("search")
         if not search or not str(search).strip():
             return None
+        # W-REFJOIN — the domain ref display facts of THIS request: a column
+        # carrying an active display join is searchable on its `{key}_name`
+        # surface by construction (entity-service.ts:1398-1399). The shape
+        # arrives pre-resolved from the list path (one resolution per request);
+        # direct callers resolve lazily here.
+        if ref_shape is None:
+            ref_shape = self._ref_display_shape()
+        ref_name_keys = ref_shape[3]
+        ref_display_sql = ref_shape[4]
         raw_text = str(search).strip()
         needle, true_chars, has_escaped = build_ilike_needle(raw_text)
 
@@ -662,7 +815,7 @@ class EntityService:
             flat.extend(str(v).split(","))
         fields = flat
 
-        allowed = set(self._searchable_scope) | {"uuid"} | set(self._actor_columns)
+        allowed = set(self._searchable_scope) | {"uuid"} | set(self._actor_columns) | set(ref_name_keys)
         rejected = [f for f in fields if f not in allowed]
         if rejected:
             raise ValidationError(
@@ -706,6 +859,21 @@ class EntityService:
                     "OR",
                 ))
                 continue
+            if f in ref_name_keys:
+                # domain ref joined-name search (W-REFJOIN — mirror of
+                # entity-service.ts:1439): the search matches the DISPLAYED
+                # surface the user reads, COALESCE'd onto the raw uuid text —
+                # same fallback shape as the *_name projection, so searching
+                # an orphan uuid fragment still finds the row.
+                ors.append((
+                    "expr",
+                    f"COALESCE({ref_display_sql[f]}, {base_ref}.{quote_ident(f)}::text)",
+                    "ILIKE",
+                    "%s ESCAPE '#'",
+                    [needle],
+                    "OR",
+                ))
+                continue
             if f in self._hot_secured_keys:
                 # RAM query index plane (piece 6): the ciphertext can never be
                 # ILIKE'd in SQL — the secured branches leave the SQL OR-group
@@ -731,9 +899,91 @@ class EntityService:
             return group([raw("1", "=", "0")], "AND")
         return None
 
+    # ── domain @Ref display joins (W-REFJOIN) — mirror of refDisplayJoinsFor ─
+
+    def _ref_display_shape(self):
+        """Per-request resolution of the domain ref display joins — mirror of
+        entity-service.ts refDisplayJoinsFor (lines 1017-1088), NEVER frozen at
+        construction (the reference rebuilds joinsFor() per request exactly
+        because the registry warms after construction).
+
+        Returns (joins, projections, secured_displays, name_keys):
+        - joins/projections: the SQL surface — LEFT JOIN per resolved ref
+          column, `<col>_name` = COALESCE(rendered template, raw col::text)
+          (query-builder.ts:195-211 — orphan refs fall back to the raw uuid
+          text, never a wrong name, never an error);
+        - secured_displays: templates referencing encrypted target columns —
+          ciphertext can never SQL-render (piece 5), the app-side composition
+          pass owns them post-fetch;
+        - name_keys: the columns carrying an active display projection — the
+          sort/search integration surface.
+
+        Skip rules verbatim: audit/deletable/clone columns never join as
+        domain refs (actor pins keep their dedicated machinery); unregistered
+        target or null display → no join, NO `_name` key at all — the honest
+        structural degradation; cross-schema targets outside the shared-table
+        exemption are segregation-refused, silently."""
+        from .display_template import display_template_keys, render_display_template
+        from .entity_registry import lookup_entity_service
+        from .schema_domain import get_schema_domain
+
+        joins = []
+        projections = []
+        secured_displays = []
+        name_keys = {}
+        display_sql_by_col = {}
+        domain = get_schema_domain()
+        shared = domain.shared_tables if domain is not None else frozenset()
+        base_ref = self.entity.qualified
+        for c in self.entity.columns:
+            if getattr(c, "ref_entity", None) is None:
+                continue
+            if getattr(c, "clone", False):
+                continue
+            if getattr(c, "audit", False) or getattr(c, "deletable", False):
+                continue
+            target = lookup_entity_service(c.ref_entity)
+            if target is None or target["display"] is None:
+                continue
+            tdecl = target["entity"]
+            if tdecl.schema != self.entity.schema and tdecl.table not in shared:
+                continue
+            tuid = None
+            for tc in tdecl.columns:
+                if tc.name == "uuid" or tc.unique:
+                    tuid = tc.name
+                    break
+            if tuid is None:
+                continue
+            template = target["display"]
+            keys = display_template_keys(template)
+            secured_target_cols = {tc.name for tc in tdecl.columns if getattr(tc, "field_secured", False)}
+            if any(k in secured_target_cols for k in keys):
+                secured_displays.append({
+                    "column": c.name,
+                    "target_decl": tdecl,
+                    "target_uid": tuid,
+                    "template": template,
+                    "display_as": c.name + "_name",
+                })
+                continue  # app-side composition owns this display — never SQL
+            alias = f"ref_{c.name}"
+            display_sql = render_display_template(template, tdecl, alias)
+            joins.append((
+                f"{quote_ident(tdecl.schema)}.{quote_ident(tdecl.table)}",
+                alias,
+                f"{quote_ident(alias)}.{quote_ident(tuid)} = {base_ref}.{quote_ident(c.name)}",
+            ))
+            projections.append(
+                f"COALESCE({display_sql}, {base_ref}.{quote_ident(c.name)}::text) AS {quote_ident(c.name + '_name')}"
+            )
+            name_keys[c.name] = True
+            display_sql_by_col[c.name] = display_sql
+        return joins, projections, secured_displays, name_keys, display_sql_by_col
+
     # ── shape: projections + joins for the actor display columns ────────────
 
-    def _list_shape(self):
+    def _list_shape(self, ref_shape=None):
         """SELECT projections in contract order: physical columns minus the
         surrogate PK in declaration order, then per actor column the display
         COALESCE + the two verdict projections — join order created → updated
@@ -801,7 +1051,17 @@ class EntityService:
                 f" AS {quote_ident(col + '_ref_key')}"
             )
         projections.extend(ordered)
-        return projections, joins
+        # ── domain @Ref display joins (W-REFJOIN) — per-request resolution,
+        # appended AFTER the actor machinery exactly like the reference
+        # joinsFor() emission order (auditable joins, then refDisplayJoinsFor).
+        # The caller may pre-resolve (the list path needs the same facts for
+        # sort/search integration — ONE resolution per request, never two).
+        if ref_shape is None:
+            ref_shape = self._ref_display_shape()
+        ref_joins, ref_projections, secured_displays, name_keys = ref_shape[0], ref_shape[1], ref_shape[2], ref_shape[3]
+        joins.extend(ref_joins)
+        projections.extend(ref_projections)
+        return projections, joins, {"secured": secured_displays, "name_keys": name_keys}
 
     # ── the list operation — entity-service.ts:1621 byte-faithful ───────────
 
@@ -823,8 +1083,14 @@ class EntityService:
             from .query_plane import FleSecuredQueryError
             raise FleSecuredQueryError("sort", sort_key)
 
+        # ONE per-request ref-join resolution (W-REFJOIN — mirror of the
+        # reference joinsFor() rebuilt per request): search, sort, shape all
+        # consume the same facts, so the registry is consulted exactly once.
+        ref_shape = self._ref_display_shape()
+        ref_name_keys = ref_shape[3]
+
         filters = []
-        search_filter = self._build_search_filter(q)
+        search_filter = self._build_search_filter(q, ref_shape)
         if search_filter is not None:
             filters.append(search_filter)
         conds = q.get("filters")
@@ -860,12 +1126,15 @@ class EntityService:
                         filters.extend(translated)
 
         deleted_mode = self._coerce_deleted_records(q.get("deleted_records"))
-        projections, joins = self._list_shape()
+        projections, joins, ref_info = self._list_shape(ref_shape)
         base_ref = self.entity.qualified
 
         # sorting — joined-name keys order on the projected *_name alias (the
-        # surface the FE shows), never the raw actor token.
-        if sort_key in self._actor_columns:
+        # surface the FE shows), never the raw actor token. W-REFJOIN: domain
+        # ref columns carrying an active display join are the same surface —
+        # mirror of entity-service.ts:1113-1124 (sort_key orders on the
+        # projected `*_name` alias, never the raw uid/uuid).
+        if sort_key in self._actor_columns or sort_key in ref_info["name_keys"]:
             sorting = [(quote_ident(sort_key + "_name"), sort_dir)]
         else:
             sorting = [(f"{base_ref}.{quote_ident(sort_key)}", sort_dir)]
@@ -918,6 +1187,7 @@ class EntityService:
                     {"page": page, "last_page": last_page, "total": total},
                 )
             self._decrypt_secured_rows(page_rows)
+            self._resolve_secured_display_names(page_rows, ref_info["secured"])
             out_rows = [{k: _to_dto_value(v) for k, v in row.items()} for row in page_rows]
             return {
                 "rows": out_rows,
@@ -974,6 +1244,11 @@ class EntityService:
         # FLE decrypt edge — the ONE ciphertext→plaintext transition (W-FLE.4):
         # after the fetch, before the wire shaping; in-place like the reference.
         self._decrypt_secured_rows(rows)
+        # piece-5 app-side display composition (W-REFJOIN — mirror of
+        # entity-service.ts resolveSecuredDisplayNames): templates referencing
+        # encrypted target columns never SQL-rendered — the names compose here,
+        # in memory, after the same decrypt edge, one read semantic per tier.
+        self._resolve_secured_display_names(rows, ref_info["secured"])
         out_rows = []
         for row in rows:
             out_rows.append({k: _to_dto_value(v) for k, v in row.items()})
@@ -1012,7 +1287,7 @@ class EntityService:
         and secured columns project ciphertext-shaped from the ext join and
         open at the decrypt edge — a destroyed key absorbing into property
         ABSENCE (piece 9 — the shell survives, the person does not)."""
-        projections, joins = self._list_shape()
+        projections, joins, ref_info = self._list_shape()
         base_ref = self.entity.qualified
         has_deleted_at = any(c.deletable_type == "deleted_at" for c in self.entity.columns)
         deleted_mode = self._coerce_deleted_records(deleted_records)
@@ -1044,6 +1319,9 @@ class EntityService:
             return None
         row = rows[0]
         self._decrypt_secured_rows([row])
+        # piece-5 app-side display composition (W-REFJOIN) — same edge as the
+        # list path: secured-template refs resolve in memory after decryption.
+        self._resolve_secured_display_names([row], ref_info["secured"])
         return self._dto_row(row)
 
     def check_exists(self, conditions):
@@ -1399,6 +1677,7 @@ class EntityService:
             fle_custody=self._fle_custody,
             event_port=self._event_port,
             entity_api_name=self._entity_api_name,
+            display=self._display,
             _write_lock=self._write_lock,
             _event_buffer=[],
         )
@@ -1484,14 +1763,18 @@ def _svc_resolution_sql(col_ref):
     return name_sql, match_sql
 
 
-def make_entity_service(conn, entity=None, meta=None, actor=None, schema=None, *, fle_custody=None, event_port=None, entity_api_name=None):
+def make_entity_service(conn, entity=None, meta=None, actor=None, schema=None, *, fle_custody=None, event_port=None, entity_api_name=None, display=None):
     """The composition factory — mirror of `dal.entityService(cfg)`. The python
     port takes the raw psycopg connection directly (the testee owns search_path
     and lifecycle); entity + meta are mandatory construction facts — without
     them the search scope and sortable universe cannot derive (the reference
     throws the same class of construction error). event_port is the sync
     fire-and-forget emission binding (W-EV.1) — without it every write is
-    eventless by construction, exactly like the reference WriteOptions."""
+    eventless by construction, exactly like the reference WriteOptions.
+    `display` (W-REFJOIN) is the entity's OWN display template
+    (`"${name} (${code})"` syntax) — the fact every OTHER entity's @Ref join
+    renders its `<col>_name` projection off; validated against the entity's
+    columns at construction, never at some later request."""
     if entity is None:
         raise ValidationError("make_entity_service requires `entity` — the declaration owns the physical facts")
     if meta is None:
@@ -1500,5 +1783,5 @@ def make_entity_service(conn, entity=None, meta=None, actor=None, schema=None, *
         )
     return EntityService(
         conn, entity, meta, actor or (lambda: "system"),
-        fle_custody=fle_custody, event_port=event_port, entity_api_name=entity_api_name,
+        fle_custody=fle_custody, event_port=event_port, entity_api_name=entity_api_name, display=display,
     )
