@@ -318,6 +318,78 @@ def _validate_sequence_decl(cls_name: str, prop: str, decl: dict) -> None:
             ZoneInfo(tz)
         except Exception:
             raise TypeError(f"{where}: sequence tz must be an IANA zone or None — got {tz!r}")
+    # revive facts — the shape contract mirror of the reference
+    # sequenceReviveShapeIssues (field-validation.ts:935), applied at
+    # decoration time: a broken revive decl is a boot error here, never a
+    # runtime surprise at the first boundary.
+    _validate_sequence_revive_decl(cls_name, prop, decl)
+
+
+def _validate_sequence_revive_decl(cls_name: str, prop: str, decl: dict) -> None:
+    """The revive shape contract on the decl — mirror of the reference
+    sequenceReviveShapeIssues semantics:
+
+      - a supplied sez* value must name a slot the pattern declares;
+      - revive_slot requires revive_every and is required by it;
+      - revive_slot must be a slot the pattern uses;
+      - the slot's decl value must be present and advanceable by
+        derive_period_label — a free-text sezionale can never revive;
+      - an 'at' pin requires a dated pattern (the grain advances the slot).
+    """
+    from primebrick_core.sequence import (
+        derive_period_label,
+        parse_grace_spec,
+        parse_revive_spec,
+        parse_sequence_pattern,
+        revive_advance_spec,
+    )
+
+    where = f"{cls_name}.{prop}"
+    parsed = parse_sequence_pattern(decl["pattern"])  # already grammar-gated above
+    sez_slots = parsed.get("sez_slots", [])
+    every = decl.get("revive_every")
+    grace = decl.get("revive_grace")
+    slot = decl.get("revive_slot")
+    for s in ("sez", "sez2", "sez3"):
+        if decl.get(s) is not None and s not in sez_slots:
+            raise TypeError(f"{where}: sequence {s} is not a slot the pattern declares")
+    if every is None:
+        if slot is not None:
+            raise TypeError(f"{where}: sequence revive_slot requires revive_every")
+        if grace is not None:
+            raise TypeError(f"{where}: sequence revive_grace requires revive_every")
+        return
+    if parse_revive_spec(every) is None:
+        raise TypeError(
+            f"{where}: sequence revive_every must be 'N (day|week|month|quarter|year)[s]' "
+            f"or 'at <RFC3339>' — got {every!r}"
+        )
+    if grace is not None and parse_grace_spec(grace) is None:
+        raise TypeError(
+            f"{where}: sequence revive_grace must be 'N (day|week|month|quarter|year)[s]' "
+            f"or 'until <RFC3339>' — got {grace!r}"
+        )
+    if slot is None:
+        raise TypeError(f"{where}: sequence revive_slot is required by revive_every")
+    if slot not in ("sez", "sez2", "sez3") or slot not in sez_slots:
+        raise TypeError(f"{where}: sequence revive_slot {slot!r} is not a slot the pattern declares")
+    value = decl.get(slot)
+    if value is None:
+        raise TypeError(f"{where}: sequence {slot} value is required — the revive axis needs a period label to advance")
+    # The advance probe — the SAME function the clone will apply, so a
+    # reviving row can never be built with an un-incrementable slot.
+    adv = revive_advance_spec(every, parsed.get("period_kind", "none"))
+    if adv is None:
+        raise TypeError(
+            f"{where}: sequence revive_every 'at' pin requires a dated pattern — "
+            f"the pattern's own grain advances the slot"
+        )
+    try:
+        derive_period_label(value, f"{adv['count']} {adv['unit']}")
+    except ValueError:
+        raise TypeError(
+            f"{where}: sequence {slot} value {value!r} cannot advance under revive_every {every!r}"
+        )
 
 
 class Clonable(EntityBase):

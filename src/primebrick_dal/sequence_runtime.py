@@ -18,6 +18,7 @@ Physical contract mirrored byte-exactly:
 """
 
 import hashlib
+import re
 from datetime import datetime, timezone
 
 from primebrick_core.sequence import (
@@ -128,14 +129,20 @@ def _materialize_sequence_row(conn, meta, uuid, name, decl, actor, binding_key=N
     """Mirror of materializeSequenceRow — idempotent provisioning:
     INSERT ... ON CONFLICT (uuid) DO NOTHING, then re-read the STORED row —
     an operator-managed row under the same deterministic uuid always wins
-    over the decl. Revive anchors: W-SEQNOW.1 decls never carry revive
-    facts, so expire_at/switch_at stay NULL (the revive machinery is the
-    deferred wave); default_from = now exactly like the reference."""
+    over the decl. Revive anchors computed HERE, never taken from the wire:
+    expire_at = the first calendar boundary strictly after now when the
+    decl carries revive_every; switch_at = expire + grace (no grace →
+    expire). default_from = now exactly like the reference."""
+    from primebrick_core.sequence import revive_add_interval, revive_expire_at
+
     table, _ = _catalog_tables(meta)
     now = datetime.now(timezone.utc)
     tz = decl.get("tz") or "UTC"
-    expire_at = None
-    switch_at = None
+    expire_at = revive_expire_at(now, decl["revive_every"], tz) if decl.get("revive_every") else None
+    switch_at = (
+        revive_add_interval(expire_at, decl["revive_grace"], tz) if expire_at and decl.get("revive_grace")
+        else expire_at
+    )
     conn.execute(
         f"INSERT INTO {table} "
         '("uuid","name","pattern","step","start","tz","sez","sez2","sez3",'
@@ -398,3 +405,180 @@ def resolve_seq_rows(conn, meta, rows, actor, mode):
             rendered = _allocate_and_render(conn, meta, spec, getattr(col, "length", None), len(g["idxs"]), actor)
             for j, row_idx in enumerate(g["idxs"]):
                 rows[row_idx][col.name] = rendered[j]
+
+
+# ---------------------------------------------------------------------------
+# The reviver — mirror of repository.ts:1148-1271 sequenceRevive.
+#
+# Phase A creates the successor of every expired reviving row (expire_at <=
+# now, no successor yet — idempotent re-fires), chaining until the CURRENT
+# generation owns now (a late job catches the chain up, one real period at
+# a time — never fabricates history); phase B physically retires rows whose
+# switch_at passed (soft-delete — history stays queryable).
+#
+# Successor construction, atomic with its INSERT:
+#   - revive_slot's value advances via derive_period_label
+#     (parse-and-preserve: "2026"→"2027", "26"→"27", "2026-Q1"→"2026-Q2");
+#   - name = base (trailing '#…' stripped) + '#' + the new slot values;
+#   - expire_at = next calendar boundary after the predecessor's (chained
+#     calendar — a late fire never compresses periods);
+#   - switch_at = new expire + grace (grace absent → expire);
+#   - default_from = the predecessor's expire boundary — the at-axis seam
+#     series resolution serves;
+#   - binding_key/pattern/step/start/tz/revive config carry over — the
+#     series and the cadence outlive the row;
+#   - revived_from/revived_at/revived_by = who/what/when.
+# only_uuid scopes the run to one row (the governed revive RPC); phase B
+# always sweeps the whole table — a switched row retires on schedule
+# regardless of what the caller asked about.
+# ---------------------------------------------------------------------------
+
+
+def sequence_revive(conn, schema, actor, now=None, only_uuid=None):
+    """The generational sweep — ONE transaction around both phases, exactly
+    like the reference dal.transaction wrap. `conn` is the raw psycopg
+    channel (autocommit or caller-owned — psycopg transaction() nests as a
+    SAVEPOINT, the join-inline semantics). `schema` is the owning schema of
+    the catalog (the service's own — every dal-backed service hosts its
+    builtin sequences table). `now` is the testability seam the reference
+    exposes — production fires unpinned (clock_timestamp())."""
+    from primebrick_core.sequence import (
+        derive_period_label,
+        parse_grace_spec,
+        parse_revive_spec,
+        parse_sequence_pattern,
+        revive_add_interval,
+        revive_advance_spec,
+        revive_expire_at,
+    )
+
+    from .executor import _execute_pg
+
+    table = f'"{schema}"."sequences"'
+    revived = []
+    with conn.transaction():
+        # Phase A — loop until no due row lacks a successor: each pass
+        # advances the chain one real period, so a long-slept job lands on
+        # the generation that owns now (skipped periods are real rows —
+        # documents dated into them resolve correctly).
+        while True:
+            now_sql = "$1" if now is not None else "clock_timestamp()"
+            uuid_sql = ""
+            if only_uuid:
+                uuid_sql = 'AND s."uuid" = ' + ("$2" if now is not None else "$1")
+            params = []
+            if now is not None:
+                params.append(now)
+            if only_uuid:
+                params.append(only_uuid)
+            cur = _execute_pg(
+                conn,
+                f'SELECT s."uuid", s."name", s."tz", s."pattern", s."sez", s."sez2", s."sez3",'
+                f' s."revive_every", s."revive_grace", s."revive_slot",'
+                f' s."expire_at", s."binding_key"'
+                f" FROM {table} s"
+                f' WHERE s."revive_every" IS NOT NULL AND s."deleted_at" IS NULL'
+                f' AND s."expire_at" IS NOT NULL AND s."expire_at" <= {now_sql}'
+                f" {uuid_sql}"
+                f" AND NOT EXISTS ("
+                f"   SELECT 1 FROM {table} n WHERE n.\"revived_from\" = s.\"uuid\""
+                f" )"
+                f' ORDER BY s."expire_at"'
+                f" LIMIT 1"
+                f" FOR UPDATE OF s",
+                params,
+            )
+            rows = cur.fetchall()
+            if not rows:
+                break
+            prev = rows[0]
+            (
+                prev_uuid, prev_name, prev_tz, prev_pattern,
+                prev_sez, prev_sez2, prev_sez3,
+                prev_every, prev_grace, prev_slot,
+                prev_expire, _prev_binding,
+            ) = prev
+            # The sez advance interval — the authored cadence, or the
+            # pattern's own grain under an 'at' pin. FOR UPDATE above
+            # serializes this read against concurrent in-tempo edits.
+            adv = revive_advance_spec(prev_every, parse_sequence_pattern(prev_pattern)["period_kind"])
+            if not adv:
+                raise ValidationErrorDal(
+                    f'sequenceRevive: predecessor {prev_uuid} revive spec "{prev_every}" cannot advance'
+                    " — stored contract broken"
+                )
+            prev_slot_values = {"sez": prev_sez, "sez2": prev_sez2, "sez3": prev_sez3}
+            next_slot_value = derive_period_label(prev_slot_values[prev_slot], f"{adv['count']} {adv['unit']}")
+            next_sez = {"sez": prev_sez, "sez2": prev_sez2, "sez3": prev_sez3, prev_slot: next_slot_value}
+            tz = prev_tz or "UTC"
+            # Explicit-instant literals never propagate: an 'at' pin fires
+            # once — the successor inherits NULL axes and lives as the
+            # permanent final generation; an 'until' grace pin likewise
+            # resolves to immediate switch at the successor's own expire.
+            every_spec = parse_revive_spec(prev_every)
+            pinned = every_spec is not None and every_spec["kind"] == "at"
+            grace_spec = parse_grace_spec(prev_grace) if prev_grace else None
+            grace_literal = grace_spec is not None and grace_spec["kind"] == "at"
+            succ_every = None if pinned else prev_every
+            succ_grace = None if (pinned or grace_literal) else prev_grace
+            expire_at = None if pinned else revive_expire_at(prev_expire, prev_every, tz)
+            switch_at = expire_at if (not succ_every or not succ_grace) else revive_add_interval(expire_at, succ_grace, tz)
+            base_name = re.sub(r"#[^#]*$", "", prev_name)
+            label = "-".join(v for v in (next_sez["sez"], next_sez["sez2"], next_sez["sez3"]) if v is not None)
+            name = f"{base_name}#{label}"[:100]
+            fire_now = now if now is not None else datetime.now(timezone.utc)
+            ins = _execute_pg(
+                conn,
+                f"INSERT INTO {table}"
+                ' ("uuid","name","pattern","step","start","tz","sez","sez2","sez3",'
+                '  "binding_key","revive_every","revive_grace","revive_slot",'
+                '  "expire_at","switch_at","default_from",'
+                '  "revived_from","revived_at","revived_by",'
+                '  "created_at","created_by","updated_at","updated_by","version")'
+                " SELECT uuidv7(), $1, \"pattern\", \"step\", \"start\", \"tz\", $2, $3, $4,"
+                '        "binding_key", $13, $14, "revive_slot",'
+                "        $5, $6, $7, $8, $9, $10,"
+                "        clock_timestamp(), $11, clock_timestamp(), $11, 1"
+                f" FROM {table} WHERE \"uuid\" = $12"
+                ' RETURNING "uuid"',
+                [
+                    name, next_sez["sez"], next_sez["sez2"], next_sez["sez3"],
+                    expire_at, switch_at, prev_expire,
+                    prev_uuid, fire_now, actor, actor, prev_uuid,
+                    succ_every, succ_grace,
+                ],
+            )
+            ins_rows = ins.fetchall()
+            if not ins_rows:
+                raise ValidationErrorDal(f"sequenceRevive: predecessor {prev_uuid} vanished mid-run")
+            revived.append({"from_uuid": str(prev_uuid), "to_uuid": str(ins_rows[0][0]), "name": name})
+        # Phase B — physical retirement: switch_at passed → soft-delete.
+        fire_now = now if now is not None else datetime.now(timezone.utc)
+        sw = _execute_pg(
+            conn,
+            f'UPDATE {table} SET "deleted_at" = $1, "deleted_by" = $2'
+            ' WHERE "switch_at" IS NOT NULL AND "switch_at" <= $1'
+            ' AND "deleted_at" IS NULL'
+            ' RETURNING "uuid"',
+            [fire_now, actor],
+        )
+        switched = [str(r[0]) for r in sw.fetchall()]
+    return {"revived": revived, "switched": switched}
+
+
+def make_sequence_revive_job(schema, conn_resolver, actor="system"):
+    """Mirror of dal-pg makeSequenceReviveJob — the ONE wiring a service
+    passes to create_microservice(sequence_revive=...). `needed` is always
+    true for a dal-backed service (the builtin sequences table mounts
+    unconditionally — the run short-circuits on an empty due set); `run`
+    resolves the connection lazily at fire time, so the option can be
+    built before init_dal() runs. The TRANSPORT is the lane-adapted
+    interim (asyncio loop in create_microservice — the chancellor job
+    harness does not exist in the lane yet); the ALGORITHM is the
+    byte-mirror. When W-JOBS lands the transport upgrades without touching
+    the algorithm."""
+    return {
+        "needed": True,
+        "schema": schema,
+        "run": lambda: sequence_revive(conn_resolver(), schema, actor),
+    }
