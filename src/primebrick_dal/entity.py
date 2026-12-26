@@ -61,6 +61,31 @@ class Column:
     clone: object = False           # @CloneField discriminant — cloned_from/cloned_at/cloned_by
     reason_of: Optional[str] = None  # @ReasonOf — this column carries the transition reason OF the named source field
     unique_group: object = None     # composite @Unique("name", order) membership — tuple (name, order); bare unique=True stays the auto single-column group
+    # write lifecycle (W-WMODE.1) — mirror of the reference @Column writeMode
+    # closed vocabulary: "once" (until-set — writable while empty, frozen the
+    # moment it holds a value) / "only" (write-never-read — physically written,
+    # excluded from every echo/projection, audit carries fact-of-change only).
+    # `write_once` above is the legacy bool carrier of the same "once" fact —
+    # the two constructors converge in __post_init__, never diverge.
+    write_mode: Optional[str] = None
+
+    def __post_init__(self):
+        if self.write_mode not in (None, "once", "only"):
+            raise ValueError(
+                f'column "{self.name}": write_mode "{self.write_mode}" is outside the closed vocabulary — '
+                'the lifecycle is one of "once" (until-set) or "only" (write-never-read), derived from the entity class'
+            )
+        # convergence — one fact, two historical carriers: the bool and the
+        # string never disagree after construction.
+        if self.write_mode == "once" and not self.write_once:
+            object.__setattr__(self, "write_once", True)
+        elif self.write_once and self.write_mode is None:
+            object.__setattr__(self, "write_mode", "once")
+        elif self.write_once and self.write_mode != "once":
+            raise ValueError(
+                f'column "{self.name}": write_once=True contradicts write_mode="{self.write_mode}" — '
+                "the until-set lifecycle is stated once, never twice diverging"
+            )
 
     @property
     def inferred_pg_type(self) -> str:

@@ -156,6 +156,7 @@ class ColumnSpec:
         sequence: dict | None = None,
         iana_of: str | None = None,
         write_once: bool = False,
+        write_mode: str | None = None,
         js_type: str | None = None,
         calculated: str | None = None,
         exclude: bool = False,
@@ -195,7 +196,21 @@ class ColumnSpec:
         self.deletable = deletable
         self.sequence = sequence
         self.iana_of = iana_of
-        self.write_once = write_once
+        # write lifecycle (W-WMODE.1) — mirror of @Column writeMode closed
+        # vocabulary; validation is eager — a malformed lifecycle is a boot
+        # error at declaration time, never a runtime surprise mid-write.
+        if write_mode not in (None, "once", "only"):
+            raise TypeError(
+                f'write_mode "{write_mode}" is outside the closed vocabulary — '
+                'the lifecycle is one of "once" (until-set) or "only" (write-never-read)'
+            )
+        if write_once and write_mode is not None and write_mode != "once":
+            raise TypeError(
+                f'write_once=True contradicts write_mode="{write_mode}" — '
+                "the until-set lifecycle is stated once, never twice diverging"
+            )
+        self.write_once = write_once or write_mode == "once"
+        self.write_mode = write_mode or ("once" if write_once else None)
         self.js_type = js_type
         self.calculated = calculated
         self.exclude = exclude
@@ -501,6 +516,7 @@ def derive_entity_decl(cls, table: str | None, schema: str | None, unique_indexe
             sequence=spec.sequence,
             iana_of=spec.iana_of,
             write_once=spec.write_once or spec.reason_of is not None,  # @ReasonOf derives write-once — entity-decorators.ts:1509
+            write_mode=spec.write_mode or ("once" if spec.reason_of is not None else None),
             js_type=spec.js_type,
             field_secured=spec.field_secured,
             reason_of=spec.reason_of,
@@ -578,8 +594,8 @@ def derive_entity_decl(cls, table: str | None, schema: str | None, unique_indexe
             reg["seqBound"] = seq
         if col.iana_of is not None:
             reg["ianaOf"] = col.iana_of
-        if col.write_once:
-            reg["writeMode"] = "once"
+        if col.write_mode is not None and col.write_mode != "full":
+            reg["writeMode"] = col.write_mode
         if col.js_type is not None:
             reg["jsType"] = col.js_type
         if col.field_secured:

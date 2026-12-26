@@ -197,6 +197,8 @@ def with_column_constraints(meta, entity):
         # write_once/write_only derive, never authored.
         if phys.write_once is True:
             out["write_once"] = True
+        if getattr(phys, "write_mode", None) == "only":
+            out["write_only"] = True
         return out
 
     def with_audit_order(col):

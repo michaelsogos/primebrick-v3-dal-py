@@ -86,7 +86,7 @@ class UnknownColumnErrorDal(Exception):
 # ─── entity meta model (executor-facing, declaration-order preserving) ─────
 
 class WriteColumn:
-    def __init__(self, name, pg_type="text", role=None, unique=False, key=False, field_secured=False, reason_of=None, unique_group=None, default_sql=None, seq_bound=None, length=None):
+    def __init__(self, name, pg_type="text", role=None, unique=False, key=False, field_secured=False, reason_of=None, unique_group=None, default_sql=None, seq_bound=None, length=None, write_mode=None):
         self.name = name
         self.pg_type = pg_type
         self.role = role  # None|"id"|"uuid"|"created_at"|"created_by"|"updated_at"|"updated_by"|"version"|"deleted_at"|"deleted_by"
@@ -114,6 +114,10 @@ class WriteColumn:
         # column physically carries the transition reason OF the named source
         # field (e.g. deleted_at); resolve_reason_sets stamps it in-write.
         self.reason_of = reason_of
+        # write lifecycle (W-WMODE.1) — mirror of the reference meta writeMode:
+        # "once" freeze enforcement lives in the update path; "only" never-read
+        # drives the RETURNING exclusion + the audit fact-of-change funnel.
+        self.write_mode = write_mode
 
 
 class WriteEntityMeta:
@@ -245,7 +249,7 @@ def write_meta_from_decl(decl):
 
             bound_name = f"{decl.table}.{c.name}"
             seq_bound = {**seq_decl, "name": bound_name, "uuid": sequence_bound_uuid(bound_name)}
-        columns.append(WriteColumn(c.name, pg_type, role=role, unique=c.unique, key=c.key, field_secured=getattr(c, 'field_secured', False), reason_of=getattr(c, 'reason_of', None), unique_group=getattr(c, 'unique_group', None), default_sql=getattr(c, 'default_sql', None), seq_bound=seq_bound, length=getattr(c, 'length', None)))
+        columns.append(WriteColumn(c.name, pg_type, role=role, unique=c.unique, key=c.key, field_secured=getattr(c, 'field_secured', False), reason_of=getattr(c, 'reason_of', None), unique_group=getattr(c, 'unique_group', None), default_sql=getattr(c, 'default_sql', None), seq_bound=seq_bound, length=getattr(c, 'length', None), write_mode=getattr(c, 'write_mode', None)))
     # domain input excludes the entity handles — id/uuid are server-managed
     # identity, never writable domain data (reference behavior: uuid is the
     # @Key handle, stamped at insert, never part of the writable payload)
@@ -309,6 +313,22 @@ def _adapt_write_param(col, value):
 def _json_eq(a, b) -> bool:
     return json.dumps(a, sort_keys=True, default=str) == json.dumps(b, sort_keys=True, default=str)  # standards-exempt: ext-json — internal audit-delta equality comparison, never leaves the process; only self-consistency matters, not wire bytes
 
+
+
+def apply_write_only_audit_delta(meta, delta, touched_props):
+    """Mirror of repository.ts applyWriteOnlyAuditDelta (arch-object-storage
+    lane, ratified): the change is evidence — the write-only key stays in the
+    delta as bare fact-of-change, but the VALUES never persist at-rest, not
+    even ciphertext: no legitimate reader will ever exist for a never-readable
+    column, so preserving any representation is pure risk surface. Keys the
+    RETURNING exclusion kept out of the row-derived delta are re-added as
+    bare facts when the write actually touched them."""
+    only_cols = [c for c in meta.columns if getattr(c, "write_mode", None) == "only"]
+    for c in only_cols:
+        if c.name in delta:
+            delta[c.name] = {}
+        if c.name in touched_props and c.name not in delta:
+            delta[c.name] = {}
 
 def calculate_delta(old: dict, new: dict) -> dict:
     """Per-key {old,new} over the keys of `new`; a key enters the delta when
@@ -518,7 +538,11 @@ def _execute_add_inner(conn, meta: WriteEntityMeta, payload: dict, actor: str, *
     # secured columns never ride the base table — not in INSERT/UPDATE,
     # not in RETURNING: the base row physically cannot carry them
     # (enforcement by construction), the projection is base truth only.
-    returning_cols = [c.name for c in meta.columns if not getattr(c, "field_secured", False)]
+    returning_cols = [
+        c.name
+        for c in meta.columns
+        if not getattr(c, "field_secured", False) and getattr(c, "write_mode", None) != "only"
+    ]
     returning = ", ".join(f'"{n}"' for n in returning_cols)
 
     insert_sql = (
@@ -628,13 +652,21 @@ def _execute_add_inner(conn, meta: WriteEntityMeta, payload: dict, actor: str, *
 
         entity_id = raw.get("id")
         entity_uuid = raw.get("uuid")
-        delta = calculate_delta({}, {c.name: raw.get(c.name) for c in meta.columns})
+        delta = calculate_delta(
+            {},
+            {
+                c.name: raw.get(c.name)
+                for c in meta.columns
+                if getattr(c, "write_mode", None) != "only"
+            },
+        )
         # FLE (piece 7 ratified): the audit carries the CIPHERTEXT representation
         # of secured writes — never plaintext, never absence: the change is
         # evidence, and crypto-shredding kills the whole history simultaneously.
         if fle_sealed is not None:
             for name, cipher in fle_sealed.items():
                 delta[name] = {"new": cipher}
+        apply_write_only_audit_delta(meta, delta, keys)
         write_audit_row(
             conn, meta,
             entity_id=entity_id,
@@ -736,6 +768,28 @@ def _execute_update_inner(conn, meta: WriteEntityMeta, payload: dict, actor: str
 
     old = _preselect(conn, meta, uuid_value)
 
+    # Write-once freeze (W-WMODE.1) — mirror of repository.ts:3643-3675: once
+    # a write-once column holds a value ANY write touching it is rejected —
+    # same-value rewrite and clearing included, no correction path. A touch =
+    # the payload key present (null-out IS a touch); "holds a value" = the
+    # current cell is neither null nor empty-string — the until-set lifecycle
+    # opens exactly while the column is empty. The raise lands BEFORE any
+    # write SQL: the rejection is atomic by construction.
+    write_once_touched = [
+        c for c in meta.columns
+        if getattr(c, "write_mode", None) == "once" and c.name in user_fields
+    ]
+    if write_once_touched and old is not None:
+        frozen = [c for c in write_once_touched if old.get(c.name) is not None and old.get(c.name) != ""]
+        if frozen:
+            plural = len(frozen) > 1
+            names = ", ".join(f"{meta.entity_class}.{c.name}" for c in frozen)
+            raise ValidationErrorDal(
+                f"update: write-once column{'s' if plural else ''} {names} "
+                f"already {'hold' if plural else 'holds'} a value — "
+                "the write-once lifecycle is absolute (no correction path)"
+            )
+
     vals = [actor]
     slots = {}
     for k in user_fields:
@@ -758,7 +812,11 @@ def _execute_update_inner(conn, meta: WriteEntityMeta, payload: dict, actor: str
     # secured columns never ride the base table — not in INSERT/UPDATE,
     # not in RETURNING: the base row physically cannot carry them
     # (enforcement by construction), the projection is base truth only.
-    returning_cols = [c.name for c in meta.columns if not getattr(c, "field_secured", False)]
+    returning_cols = [
+        c.name
+        for c in meta.columns
+        if not getattr(c, "field_secured", False) and getattr(c, "write_mode", None) != "only"
+    ]
     returning = ", ".join(f'"{n}"' for n in returning_cols)
 
     unique_changed = [c for c in meta.unique_domain if c.name in user_fields]
@@ -867,7 +925,13 @@ def _execute_update_inner(conn, meta: WriteEntityMeta, payload: dict, actor: str
             )
 
         merged = dict(old or {})
-        merged.update({c.name: raw.get(c.name) for c in meta.columns})
+        merged.update(
+            {
+                c.name: raw.get(c.name)
+                for c in meta.columns
+                if getattr(c, "write_mode", None) != "only"
+            }
+        )
         forced = [r for r in ("updated_at", "updated_by") if meta.col(r) is not None]
         delta = calculate_delta_with_forced(old or {}, merged, forced)
         # FLE (piece 7 ratified): secured changes surface in the audit as
@@ -879,6 +943,7 @@ def _execute_update_inner(conn, meta: WriteEntityMeta, payload: dict, actor: str
                 if old_cipher is not None:
                     entry = {"old": old_cipher, "new": cipher}
                 delta[name] = entry
+        apply_write_only_audit_delta(meta, delta, user_fields)
         write_audit_row(
             conn, meta,
             entity_id=raw.get("id") or (old or {}).get("id"),
@@ -942,7 +1007,11 @@ def _execute_soft_write(conn, meta: WriteEntityMeta, payload: dict, actor: str, 
     # secured columns never ride the base table — not in INSERT/UPDATE,
     # not in RETURNING: the base row physically cannot carry them
     # (enforcement by construction), the projection is base truth only.
-    returning_cols = [c.name for c in meta.columns if not getattr(c, "field_secured", False)]
+    returning_cols = [
+        c.name
+        for c in meta.columns
+        if not getattr(c, "field_secured", False) and getattr(c, "write_mode", None) != "only"
+    ]
     returning = ", ".join(f'"{n}"' for n in returning_cols)
 
     sql = (
@@ -2410,7 +2479,11 @@ def execute_hard_delete(conn, meta: WriteEntityMeta, payload: dict, actor: str) 
 
     # secured columns never ride the base table — the RETURNING projection
     # is base truth only, exactly like every other write machine.
-    returning_cols = [c.name for c in meta.columns if not getattr(c, "field_secured", False)]
+    returning_cols = [
+        c.name
+        for c in meta.columns
+        if not getattr(c, "field_secured", False) and getattr(c, "write_mode", None) != "only"
+    ]
     returning = ", ".join(f'"{n}"' for n in returning_cols)
 
     version_col = meta.col("version")

@@ -743,6 +743,13 @@ class EntityService:
         for c in self.entity.columns:
             if c.key and not c.unique and c.name != "uuid":
                 continue  # surrogate id — join plumbing, never wire
+            # writeMode:"only" (W-WMODE.1 — mirror of projectAllExceptSurrogateId,
+            # entity-service.ts:708-722): write-never-read — excluded from EVERY
+            # projection this shared builder feeds, so PG never returns it on
+            # generic paths and no downstream strip logic is ever load-bearing.
+            # The only escape is explicit code-authored leaf reads.
+            if getattr(c, "write_mode", None) == "only":
+                continue
             if getattr(c, "field_secured", False):
                 # FLE read-path (W-FLE.4, mirror of query-builder.ts renderProjection):
                 # secured columns project from the ext join alias ciphertext-shaped —
