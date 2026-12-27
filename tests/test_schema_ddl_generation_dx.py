@@ -86,10 +86,10 @@ def decls():
             "index_specs": [{"name": "gen_unique_active_idx", "columns": [{"name": "email"}], "where": "active IS TRUE"}],
             "columns": [
                 _base_key(),
-                {"property_key": "email", "sql_name": "email", "pg_type": "text", "unique": True},
+                {"property_key": "email", "sql_name": "email", "pg_type": "text", "unique": True, "index": True},
                 {"property_key": "tenant", "sql_name": "tenant", "pg_type": "text", "unique_group": {"name": "gen_unique_pair_uq", "order": 1}},
                 {"property_key": "code", "sql_name": "code", "pg_type": "text", "unique_group": {"name": "gen_unique_pair_uq", "order": 2}},
-                {"property_key": "active", "sql_name": "active", "pg_type": "boolean", "index": True},
+                {"property_key": "active", "sql_name": "active", "pg_type": "boolean"},
             ],
         },
         {
