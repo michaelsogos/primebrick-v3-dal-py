@@ -106,6 +106,49 @@ When closing ANY branch (`feature/*`, `release/*`, `hotfix/*`):
 
 5. **For Release/Hotfix**: Also merge `main` back to `develop` to stay aligned
 
+## Cross-lane coordination — integrate, finish, notify (never wait)
+
+Parallel lanes share `develop` as the handoff surface. The normal case —
+your feature is complete and another lane needs it, or nobody does:
+
+1. `git fetch origin && git merge origin/develop` inside your feature
+   branch (INTEGRATE DEVELOP — the STALE BASE rule requires the feature
+   to contain every base commit before closing).
+2. `bun tools/gitflow.ts finish <name>` — governed close: merge, push,
+   delete. You are now debt-free; your job is NEVER to wait for other lanes.
+3. Notify the dependent lane in writing (their plan file or direct
+   message): they run step 1 on their own feature and have everything.
+
+The reverse case — you need someone else's unfinished work: escalate to
+the user; they coordinate the other lane's finish, then you integrate.
+
+### The occupied-checkout case study
+
+A finish mechanically requires a clean checkout of the base branch. If the
+machine checkout is occupied by uncommitted state:
+
+1. **Measure before attributing** — diff the dirty content against both
+   HEAD and origin/develop. Regenerated artifacts (matrix, extraction
+   output) on a stale tree are derived bytes, reproducible and already
+   superseded: never irreplaceable work. Never attribute authorship to a
+   lane without forensic evidence.
+2. **Preserve reversibly** — copy the bytes outside the repo before any
+   restore. Nothing is ever destroyed irrecoverably.
+3. **Use a worktree for the integrate** — `git worktree add` on your
+   feature branch never touches the occupied tree. Logical conflicts are
+   independent of physical occupation: disjoint files merge clean.
+4. The git branch-checkout exclusion prevents two worktrees from sharing
+   the base branch — the final governed finish executes in the machine
+   checkout once cleaned, never around it.
+
+Case study measured 2026-12-27 (py-lane, fabric-spec): a conformance testee
+finish appeared blocked by foreign dirty matrix files. Forensic diff proved
+the bytes were stale regeneration output — derived, reproducible, already
+superseded by committed state. Integrate in a temporary worktree merged
+clean (disjoint files), backup+restore freed the checkout, the governed
+finish landed the same hour. Waiting for the other lane would have been
+pure debt: the logical conflict never existed — only physical occupation.
+
 ## CRITICAL: Version Bump MUST Be Committed Before Merge
 
 **The `package.json` version MUST be updated and committed on the `release/` or `hotfix/` branch BEFORE merging to `main`.**
