@@ -647,6 +647,10 @@ def derive_entity_decl(cls, table: str | None, schema: str | None, unique_indexe
     spec.columns = cols_by_prop
     spec.calculated = machine_calculated
     derived = derive_persistence_meta(spec)
+    # the derived persistence meta rides the class — the schema-diff pipeline
+    # (W-DDL) consumes it to emit the DDL the brick author no longer writes
+    # by hand; one derivation at class-definition time feeds every consumer.
+    cls.__persistence_meta__ = derived
 
     # anonymized_at — the FLE privacy-erasure marker (piece 7.5 ratified,
     # entity-decorators.ts:1799-1820): any entity carrying secured columns
