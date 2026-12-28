@@ -1,0 +1,56 @@
+name: Release
+
+on:
+  push:
+    tags:
+      # Numeric version tags: 3.0.0, 3.1.2, etc. — the governed finish of a
+      # release/X.Y.Z branch pushes exactly one of these.
+      - "[0-9]+.[0-9]+.[0-9]+"
+
+# OIDC Trusted Publishing: no PYPI_TOKEN needed.
+# GitHub Actions generates an OIDC token that PyPI verifies against the
+# Trusted Publisher configuration on the project — mirror of the npm
+# publishing contract the TS libraries already keep.
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Verify release invariant (tag == pyproject version)
+        # The tag is transport; the committed sentinel is the truth. A tag
+        # drifted from pyproject.toml must never reach PyPI — enforcement
+        # here, never a human reminder.
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          PKG=$(python3 -c "import re; print(re.search(r'^version\s*=\s*\"([^\"]+)\"', open('pyproject.toml').read(), re.M).group(1))")
+          if [ "$TAG" != "$PKG" ]; then
+            echo "::error::tag $TAG drifted from pyproject.toml $PKG — the invariant is broken, refusing to publish"
+            exit 1
+          fi
+          echo "invariant verified: $TAG == pyproject.toml"
+
+      - name: Setup Python
+        uses: actions/setup-python@v7.1.0
+        with:
+          python-version: "3.13"
+
+      # The build dependency is a leaf tool, not a product dependency:
+      # version pinned per the fixed-versions doctrine.
+      - name: Install build
+        run: pip install "build==1.2.2.post1"
+
+      - name: Build sdist + wheel
+        run: python -m build
+
+      - name: Publish to PyPI (OIDC Trusted Publishing)
+        # No password/token — OIDC handles authentication.
+        # Requires Trusted Publisher configured on pypi.org:
+        #   project → publishing → Repository: michaelsogos/<this-repo>
+        #   Workflow: release.yml
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086

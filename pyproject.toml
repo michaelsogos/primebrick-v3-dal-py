@@ -1,0 +1,45 @@
+# primebrick-dal — Python implementation of the Primebrick DAL (dal-pg mirror).
+# Measured against primebrick-v3-fabric-spec golden vectors, never assumed.
+# Runtime deps pinned since WP6 (migration-outcomes needs a real driver).
+
+[build-system]
+requires = ["setuptools==75.8.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "primebrick-dal"
+version = "3.0.0"
+description = "Python implementation of the Primebrick data access layer (dal-pg mirror), conformant to primebrick-v3-fabric-spec"
+readme = "README.md"
+license = { text = "MIT" }
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Operating System :: OS Independent",
+    "Topic :: Software Development :: Libraries :: Application Frameworks",
+]
+
+requires-python = ">=3.13"
+# Fixed pins only — docs/ai/package-versioning.md.
+# psycopg[binary]==3.3.9: WP6 migration engine driver (3.3.10 skipped — 5 days
+# old at pin time, 7-day rule). cryptography: ed25519 manifest verify is engine
+# code (promoted from transitive in WP6). tzdata: WP5 IANA db for Windows.
+dependencies = [
+    "psycopg[binary]==3.3.9",
+    "cryptography==51.0.1",
+    "tzdata==2026.6",
+]
+
+[project.urls]
+Homepage = "https://github.com/michaelsogos/primebrick-v3-dal-py"
+Conformance = "https://github.com/michaelsogos/primebrick-v3-fabric-spec"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-dir]
+"" = "src"
