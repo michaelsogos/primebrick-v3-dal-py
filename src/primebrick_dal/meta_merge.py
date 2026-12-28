@@ -193,6 +193,21 @@ def with_column_constraints(meta, entity):
                 out["ref"] = {"entity_field": f'{col["key"]}_ref_entity', "key_field": f'{col["key"]}_ref_key'}
             else:
                 out["ref"] = {"entity": phys.ref_entity}
+        # Seq-bound: `format` + `seq.uuid`/`seq.name` are class facts — the
+        # authored surface half (modes/default_mode/allow_create) merges
+        # under the derived bound identity (column-constraints.ts:185-194).
+        # The resolution mirrors the write path (executor.py:245-252): name
+        # `<table>.<field>`, uuid deterministico noto prima che la riga catalogo esista.
+        if getattr(phys, "sequence", None) is not None:
+            from .meta_derivation import sequence_bound_uuid  # deferred — executor.py:248 precedent
+
+            bound_name = f"{persistence.table}.{phys.name}"
+            out["format"] = "sequence"
+            out["system_generated"] = True
+            seq_merged = dict(col.get("seq") or {})
+            seq_merged["uuid"] = sequence_bound_uuid(bound_name)
+            seq_merged["name"] = bound_name
+            out["seq"] = seq_merged
         # `@FieldSecured` — the served secured+hot+personal_data facts are
         # class facts (piece 3.5): the FE cross-references them with row-level
         # presence for the shield-lock/shield-x affordances. `hot` is always
@@ -250,6 +265,35 @@ def with_column_constraints(meta, entity):
             raise Error(
                 f'withColumnConstraints[{cls}]: column "{col["key"]}" restates derived prop(s) {", ".join(restated)} — '
                 "the entity class is the source; remove the authored value(s)"
+            )
+        # @SequenceField — the binding is a class fact like ref/type:
+        # format:"sequence" and seq.uuid/seq.name are DERIVED (the entity owns
+        # them). The surface-config half (seq.modes/default_mode/allow_create)
+        # stays authorable — placement config, not binding
+        # (column-constraints.ts:683-704).
+        if getattr(phys, "sequence", None) is not None:
+            if col.get("format") is not None:
+                raise Error(
+                    f'withColumnConstraints[{cls}]: column "{col["key"]}" authors format on a @SequenceField column — '
+                    'the binding derives format:"sequence"; drop the authored value'
+                )
+            seq_auth = col.get("seq")
+            if seq_auth is not None and (seq_auth.get("uuid") is not None or seq_auth.get("name") is not None):
+                raise Error(
+                    f'withColumnConstraints[{cls}]: column "{col["key"]}" authors seq.uuid/seq.name — '
+                    f'the binding derives them ("{persistence.table}.{col["key"]}"); only seq.modes/default_mode/allow_create are authorable'
+                )
+        elif col.get("format") == "sequence" or col.get("seq") is not None:
+            raise Error(
+                f'withColumnConstraints[{cls}]: column "{col["key"]}" authors a sequence contract '
+                "without @SequenceField on the entity class — the class owns the binding"
+            )
+        # system_generated derives from the @SequenceField binding —
+        # never declared by hand (column-constraints.ts:327-331).
+        if col.get("system_generated") is not None:
+            raise Error(
+                f'withColumnConstraints[{cls}]: column "{col["key"]}" authors system_generated — '
+                "the flag is derived from the entity class (@SequenceField binding); never declared by hand"
             )
         # @IanaOf — same ownership shape as the write-mode lifecycle: the
         # pair binding lives on the entity class and datetime_iana_toggle is
