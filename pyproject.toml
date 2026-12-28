@@ -8,7 +8,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "primebrick-dal"
-version = "3.0.0"
+version = "3.0.1"
 description = "Python implementation of the Primebrick data access layer (dal-pg mirror), conformant to primebrick-v3-fabric-spec"
 readme = "README.md"
 license = { text = "MIT" }
@@ -29,6 +29,7 @@ requires-python = ">=3.13"
 # old at pin time, 7-day rule). cryptography: ed25519 manifest verify is engine
 # code (promoted from transitive in WP6). tzdata: WP5 IANA db for Windows.
 dependencies = [
+    "primebrick-core==3.0.1",
     "psycopg[binary]==3.3.9",
     "cryptography==51.0.1",
     "tzdata==2026.6",
