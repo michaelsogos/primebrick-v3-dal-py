@@ -1,0 +1,165 @@
+---
+title: Entities & decorators
+description: The complete Python authoring vocabulary — @entity, key, column, mixins, and every enrichment binding — with the derivation facts the platform guarantees.
+---
+
+# Entities & decorators
+
+Entities are plain Python classes declared with `@entity`, `key()` and
+`column()`. The class maps to a table; each annotated attribute maps to a
+column. snake_case everywhere — DB column, Python attribute, JSON response:
+one name, three planes, zero translation layers.
+
+## Doctrine — declarative enrichment, never auto-generated columns
+
+Enrichment bindings (`sequence=…`, `ref_entity=…`, `iana_of=…`, `reason_of=…`,
+`field_secured=True`, `write_mode=…`) attach **behaviour** to a column —
+pairing, enforcement, rendering treatment, freeze semantics. They NEVER
+create columns.
+
+**Every column is always declared** — either by a mixin (`Auditable`,
+`Deletable`) or explicitly in the class body. Nothing materializes a column
+you never wrote down: behaviours are declarative, never convention. What
+derivation legitimately produces is everything at the **meta and enforcement
+layer** — pair wiring, badge treatment, visibility defaults, write-path
+invariants. Those derive from the binding and may never be hand-authored
+redundantly: hand-authoring a derived meta key is a boot-time error.
+
+## The minimum viable entity
+
+```python
+from uuid import UUID
+from primebrick_dal.authoring import Auditable, Deletable, column, entity, key
+
+@entity("products", schema="mybrick")
+class ProductEntity(Auditable, Deletable):
+    uuid: UUID = key(pg_type="uuid")
+    name: str = column(length=120, nullable=False, unique=True)
+    note: str | None = column(nullable=True)
+```
+
+That is enough for the platform to serve the full CRUD surface, render the
+list and the form in the frontend, stamp audit columns, enforce optimistic
+locking and soft-delete — no further wiring.
+
+## Assembly order — the physical truth
+
+The derived declaration assembles columns in canonical order, and the
+migration engine emits the table DDL in exactly this order:
+
+1. **audit group** — `created_at`, `created_by`, `updated_at`, `updated_by`, `version`
+2. **deletable group** — `deleted_at`, `deleted_by`
+3. **key columns** — in declaration order
+4. **domain columns** — in declaration order
+
+## Type mapping — annotation to PostgreSQL
+
+| annotation | pg type |
+|---|---|
+| `str` | text |
+| `UUID` | uuid |
+| `int` | int8 |
+| `float` | float8 |
+| `bool` | boolean |
+| `datetime` | timestamptz |
+| `date` / `time` | date / time |
+| `bytes` | bytea |
+| `Decimal` | numeric |
+| user classes, bare `dict`/`list` | jsonb |
+| `list[X]` | element-base array |
+
+`X | None` means nullable; a bare annotation means NOT NULL. An annotation
+the platform cannot map raises `TypeError` at class definition — you find
+out at import time, never in production. Semantic pins: `version` is always
+int4, audit stamps timestamptz/text, actor columns carry a reference to the
+user profile.
+
+## The enrichment gallery
+
+Every binding below is demonstrated live in the boilerplate brick — the
+`test_item` entity is the canonical living example of each.
+
+### `sequence={...}` — governed auto-numbering
+
+```python
+doc_number: str | None = column(length=30, nullable=True,
+    sequence={"pattern": "DOC-{seq:5}", "step": 1, "start": 1})
+```
+
+A business code the system allocates: the served meta carries
+`format: "sequence"` and `system_generated: true` with the deterministic
+sequence identity derived from the declaration; the write transaction
+allocates the next number on omission — a client-supplied literal is
+refused typed. Physically nullable because the system fills it: never
+required, never editable.
+
+### `ref_entity=…` — domain references
+
+```python
+customer_uuid: str | None = column(pg_type="uuid", nullable=True, ref_entity="test_customer")
+```
+
+The column carries the target row's uuid; every composed read projects
+`<column>_name` — the target's display template rendered live at read time
+(a LEFT JOIN projection, never a stored copy). Rename the target and every
+referencing row shows the new name from the first read. Orphans degrade to
+the raw uuid text, never a wrong name.
+
+### `iana_of=…` — datetime/zone pairs
+
+```python
+starts_at: str | None = column(pg_type="timestamptz", nullable=True)
+starts_at_tz: str | None = column(pg_type="text", nullable=True, iana_of="starts_at")
+```
+
+The binding lives on the zone column and derives atomicity: a wire entity
+carrying exactly one of the pair is refused typed — the pair travels
+together or not at all, on create and update alike.
+
+### `write_mode=…` — write lifecycles
+
+```python
+external_ref: str | None = column(length=120, nullable=True, write_mode="once")
+pin_code: str | None = column(nullable=True, write_mode="only")
+```
+
+- `once` — assignable once in the row's lifetime; after it holds a value any
+  write touching it is refused typed, same-value resend and null-out
+  included, atomically.
+- `only` — physically written, never read back through any generic path:
+  excluded from write echoes and projections; audit keeps the bare
+  fact-of-change. The declaration IS the disclosure policy.
+
+### `field_secured=True` / `secured_hot=True` — field-level encryption
+
+```python
+secret_note: str | None = column(nullable=True, field_secured=True)
+secret_code: str | None = column(nullable=True, field_secured=True, secured_hot=True)
+```
+
+Born-secured columns are physically absent from the base table: ciphertext
+only in the `<table>_pii` artifact, key per-row in the schema's
+`crypto_keys`. The `secured_hot` variant additionally carries plaintext-
+equivalent query power in the owner process RAM index — filter, sort and
+search answer over ciphertext. Cold fields refuse every query reference,
+typed.
+
+### `reason_of=…` — transition reasons
+
+```python
+deleted_at_reason: str | None = column(length=100, nullable=True, reason_of="deleted_at")
+```
+
+The column physically carries the WHY of the watched transition,
+constrained by the companion vocabulary the mandate graph computes per
+destination state — auto-nulled when the watched field transitions without
+a riding reason, so a live row never carries a stale WHY.
+
+## What the declaration feeds — one fact, every plane
+
+The decorated class derives `__entity_decl__` at class-definition time, and
+that single object drives: the schema patch DDL, the write-path meta
+(`write_meta_from_decl`), the read-plane list composition, and the served
+metadata merge the frontend renders from. The brick never restates the
+inventory in a second vocabulary — if you are copying column names into a
+second file, stop: that file should not exist.
