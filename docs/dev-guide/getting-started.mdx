@@ -1,0 +1,142 @@
+---
+title: Getting started
+description: Declare your first entity in Python, watch the platform derive everything from the declaration, and run a governed write against a real database — in about ten minutes.
+---
+
+# Getting started
+
+This page takes you from zero to a governed write in about ten minutes:
+declare an entity, inspect what the platform derives from the declaration,
+and execute insert + read through the same machinery your brick uses in
+production. It assumes you have `primebrick-dal-py` importable (pip-installed
+or vendored — every brick skeleton already carries it) and a PostgreSQL
+database reachable through a connection string.
+
+## The one idea that matters
+
+In Primebrick you never write CRUD, never write inventory files, never restate
+your schema in a second vocabulary. **The decorated class IS the declaration**,
+and one declaration feeds every plane: the schema patches, the write path, the
+served metadata the frontend renders forms from, the audit trail. If you find
+yourself writing the same fact twice, you are outside the model.
+
+## 1. Declare the entity
+
+An entity is a plain Python class. The `@entity` decorator derives the
+canonical declaration at class-definition time and pins it on the class —
+there is no registration step, no schema file, no second inventory:
+
+```python
+from uuid import UUID
+from primebrick_dal.authoring import Auditable, Deletable, column, entity, key
+
+@entity("docs_probe_products", schema="boilerplate")
+class ProductEntity(Auditable, Deletable):
+    uuid: UUID = key(pg_type="uuid")
+    name: str = column(length=120, nullable=False, unique=True)
+    note: str | None = column(nullable=True)
+
+decl = ProductEntity.__entity_decl__
+print("derived columns:", [c.name for c in decl.columns])
+```
+
+Read the class body as the whole truth:
+
+- `Auditable` brings `created_at`/`created_by`/`updated_at`/`updated_by`/`version`
+  — audit stamps and the optimistic-lock version, physically first in the table.
+- `Deletable` brings `deleted_at`/`deleted_by` — soft delete is a platform
+  behavior, never a column you write yourself.
+- The type annotation maps to the PostgreSQL type (`str`→text, `UUID`→uuid,
+  `int`→int8, `Decimal`→numeric, `datetime`→timestamptz…); `X | None` means
+  nullable, a bare annotation means NOT NULL. An annotation the platform
+  cannot map raises at class definition — never a silent text column.
+
+Running the block prints the derivation in canonical physical order — audit
+group, deletable group, key, then your domain columns in declaration order:
+
+```
+derived columns: ['created_at', 'created_by', 'updated_at', 'updated_by', 'version', 'deleted_at', 'deleted_by', 'uuid', 'name', 'note']
+```
+
+## 2. The write path is governed, always
+
+Every write in Primebrick carries an **actor** — the platform refuses
+unattributed mutation by construction. The write meta derives from the same
+declaration; you never assemble statements yourself:
+
+```python
+import os
+import psycopg
+from primebrick_dal.executor import write_meta_from_decl, execute_add
+
+meta = write_meta_from_decl(decl)
+conn = psycopg.connect(os.environ["DATABASE_URL"])
+```
+
+`execute_add` is not a thin INSERT wrapper: it stamps the audit columns,
+enforces unique conflicts with typed errors (never a bare database exception),
+honors write modes, allocates sequence numbers in the same transaction, and
+keeps field-secured values out of the base table — all derived from the
+declaration you wrote in step 1.
+
+## 3. Execute against a real database
+
+In a real brick the migration engine derives the table DDL from the
+declaration and applies it at boot — you never hand-write it. Here we create
+the probe table bare so you can see the physics, then drop it when done:
+
+```python
+conn.execute('DROP TABLE IF EXISTS "boilerplate"."docs_probe_products"')
+conn.execute(
+    'CREATE TABLE "boilerplate"."docs_probe_products" ('
+    '"created_at" timestamptz DEFAULT now() NOT NULL,'
+    '"created_by" text NOT NULL,'
+    '"updated_at" timestamptz DEFAULT now() NOT NULL,'
+    '"updated_by" text NOT NULL,'
+    '"version" int4 DEFAULT 1 NOT NULL,'
+    '"deleted_at" timestamptz,'
+    '"deleted_by" text,'
+    '"uuid" uuid DEFAULT uuidv7() NOT NULL PRIMARY KEY,'
+    '"name" varchar(120) NOT NULL,'
+    '"note" text)'
+)
+conn.execute('CREATE UNIQUE INDEX "docs_probe_products_name_uq" ON "boilerplate"."docs_probe_products" ("name")')
+conn.commit()
+
+result = execute_add(conn, meta, {"name": "docs-probe", "note": "written by the guide"}, actor="docs-guide")
+conn.commit()
+print("inserted uuid:", result["uuid"])
+print("created_by:", result["created_by"])
+```
+
+Two facts worth noticing in the output: the `uuid` was minted by the database
+(the platform time-ordered `uuidv7()`), and `created_by` carries the actor you
+passed — attribution is never optional.
+
+## 4. Read it back
+
+```python
+rows = conn.execute(
+    'SELECT "name", "note", "created_by" FROM "boilerplate"."docs_probe_products" WHERE "uuid" = %s',
+    [result["uuid"]],
+).fetchall()
+assert rows and rows[0][0] == "docs-probe", "the row the guide wrote must read back"
+print("read back:", rows[0])
+
+conn.execute('DROP TABLE "boilerplate"."docs_probe_products"')
+conn.commit()
+conn.close()
+print("DOCS-PROBE-OK")
+```
+
+The probe table is dropped at the end — a guide that leaves residue in your
+database is a defect, not a convenience.
+
+## What you have proven
+
+If the script printed `DOCS-PROBE-OK`, you have exercised the exact machinery
+a production brick uses: declaration-derived metadata, governed writes with
+mandatory actor attribution, conflict-aware inserts, platform uuid minting.
+From here the natural next reads are [Entities & decorators](entities.mdx)
+for the full authoring vocabulary, and the brick authoring journey in the
+microservices dev-guide for how these declarations become a running service.
