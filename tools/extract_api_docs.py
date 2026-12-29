@@ -184,10 +184,11 @@ def cell(text: str) -> str:
     """Table-cell safety: a raw pipe inside a cell terminates it at the GFM
     parser level regardless of backtick spans — the cell count shifts and the
     displaced content breaks the MDX build (measured by the zudoku prova del 9
-    on union-type signatures: `X | None` inside a signature cell). HTML entity
-    renders as a pipe visually and is parser-inert — same escaping family as
-    mdx_safe."""
-    return text.replace("|", "&#124;")
+    on union-type signatures: `X | None` inside a signature cell). The escape
+    is backslash-pipe — the GFM canonical mechanism, same as the TS renderer
+    contract (render-api-reference.mjs esc()); HTML entities do NOT decode
+    inside code spans and render as visible noise (measured)."""
+    return text.replace("|", "\\|")
 
 
 def render(data: dict) -> str:
