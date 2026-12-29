@@ -1,6 +1,7 @@
 {
   "pages": [
     "getting-started",
-    "entities"
+    "entities",
+    "api-reference"
   ]
 }

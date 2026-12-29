@@ -1,0 +1,271 @@
+---
+title: API Reference
+description: Complete API reference for primebrick-dal — every public symbol.
+---
+<!-- AUTO-GENERATED:reference -->
+
+# API Reference
+
+Every public symbol from `primebrick-dal` (v0.1.0), rendered mechanically
+from the stdlib-inspect extraction. This page is regenerated from
+`docs/dev-guide/_extracted/api.json` by `python tools/extract_api_docs.py` —
+do not edit by hand.
+
+## `primebrick_dal.display_template`
+
+Display-template → SQL renderer for join display projections — byte-faithful
+
+| Function | Signature | Description |
+|----------|-----------|-------------|
+| `display_template_keys` | `(template: str)` | Token keys of a display template — construction-time analysis driver: |
+| `materialize_display_template` | `(template: str, row: dict)` | `${key}` tokens interpolate against the raw hydrated row — the python |
+| `render_display_template` | `(template: str, entity, alias: str) -> str` | SQL twin — `entity` is the python EntityDecl of the JOINED entity: the |
+
+## `primebrick_dal.entity`
+
+entity.py — entity declaration model (python port of the dal-pg semantics).
+
+### `Column(name: str, pg_type: str = 'text', key: bool = False, unique: bool = False, nullable: bool = True, audit: object = False, deletable: object = False, length: Optional[int] = None, default_sql: Optional[str] = None, identity: bool = False, ref_entity: Optional[str] = None, sequence: object = None, iana_of: Optional[str] = None, write_once: bool = False, js_type: Optional[str] = None, field_secured: bool = False, secured_hot: bool = False, personal_data: bool = False, clone: object = False, reason_of: Optional[str] = None, unique_group: object = None, write_mode: Optional[str] = None) -> None`
+
+| Member | Signature | Description |
+|--------|-----------|-------------|
+| `audit_type` | `property` |  |
+| `deletable_type` | `property` |  |
+| `effective_default_sql` | `property` | Semantic defaultSql pins the TS decorators inject (entity-decorators.ts |
+| `inferred_pg_type` | `property` | The resolved storage type exactly as the TS inference chain renders |
+| `is_audit_actor` | `property` | Audit ACTOR columns (`*_by`) — the governed audit.actors vocabulary |
+| `is_audited` | `property` | The `audited` section fact — audit/deletable stamps all carry it. |
+
+### `EntityDecl(entity_class: str, table: str, schema: str, columns: tuple, domain_columns: tuple, audit_trail: bool = False, calculated: object = None, reason_vocabulary_of: object = None, unique_indexes: object = None) -> None`
+
+The generator-facing entity declaration. `columns` is the canonical ordered inventory; `domain_columns` the declaration-order writable fields (name, note, enabled for the conformance entity).
+
+| Member | Signature | Description |
+|--------|-----------|-------------|
+| `column` | `(self, name: str) -> Optional[Column]` |  |
+| `dotted` | `property` |  |
+| `key_column` | `property` |  |
+| `qualified` | `property` |  |
+| `unique_columns` | `property` |  |
+
+| Function | Signature | Description |
+|----------|-----------|-------------|
+| `entity_by_name` | `(name: str) -> EntityDecl` | The registry the testee resolves — mirrors sql-fixture.ts:140. |
+
+## `primebrick_dal.entity_registry`
+
+Entity-service registry — the name→service map behind domain ref display
+
+| Function | Signature | Description |
+|----------|-----------|-------------|
+| `entity_api_name` | `(entity_class_name: str) -> str` | `RdjoinCustomerEntity` → `rdjoin_customer`, exactly the reference |
+| `lookup_entity_service` | `(api_name: str)` | The registered facts for one api name, or None when the name never |
+| `register_entity_service` | `(entity, display=None, key=None)` | Register one service's facts under its api name. `entity` is the |
+
+## `primebrick_dal.errors`
+
+errors.py — the typed error vocabulary of the read/composition plane.
+
+### `Error`
+
+The plain JS `Error` — construction-time contract violations the reference throws untyped (`throw new Error(...)`): the merge machinery's validation spine is exactly this. The class name IS the wire name.
+
+### `NotFoundError`
+
+Common base class for all non-exit exceptions.
+
+### `PageOutOfRangeError(message: str, detail: object = None)`
+
+Requested page beyond the last — probed against the real total. Code PAGE_OUT_OF_RANGE. Carries &#123;page, last_page, total&#125; detail.
+
+### `PageSizeExceededError`
+
+page_size beyond the hard ceiling — extends ValidationError but narrows the wire code to ERR13.
+
+### `ValidationError`
+
+Wire-envelope guard failure — 400. Code VALIDATION.
+
+## `primebrick_dal.meta_merge`
+
+meta_merge.py — the python port of `withColumnConstraints` (W1.3), measured
+
+| Function | Signature | Description |
+|----------|-----------|-------------|
+| `with_column_constraints` | `(meta, entity)` | The merge — (authored fragment, entity declaration) → merged wire meta. |
+
+## `primebrick_dal.query_plane`
+
+query_plane.py — the SELECT half of the python dal: semantic query construction
+
+### `FleSecuredQueryError(where: str, sql_name: str)`
+
+Query-oracle enforcement (mirror of query-builder.ts piece 5/8): a filter/sort reaching the SQL plane on a secured column can never work (random-iv ciphertext) and MUST fail fast typed — never the raw missing-column SQL error, never a silent wrong answer.
+
+### `ParamWriter()`
+
+| Member | Signature | Description |
+|--------|-----------|-------------|
+| `add` | `(self, value) -> str` |  |
+
+| Function | Signature | Description |
+|----------|-----------|-------------|
+| `assert_not_secured_ref` | `(entity, key: str, where: str) -> None` | The one enforcement funnel — every structured filter/sort reference |
+| `build_select` | `(*, base_ref: str, projections: list, joins: list, filters, deleted_mode, has_deleted_at: bool, sorting: list, limit, offset, include_total_records_window: bool, entity, pg_type_of)` | Compose the SELECT statement. `projections` is a list of SQL fragments |
+| `fv` | `(key, op, value, connector='AND')` |  |
+| `group` | `(exprs, connector='AND')` |  |
+| `is_textlike_pg_type` | `(pg_type) -> bool` |  |
+| `like_needs_text_cast` | `(key: str, pg_type) -> bool` | query-builder likeNeedsTextCast — uuid always; unknown types never; |
+| `normalize_pg_type` | `(pg_type: str) -> str` | `varchar(200)` → `varchar` — the parenthesized-length strip both |
+| `quote_ident` | `(part: str) -> str` |  |
+| `raw` | `(left, op, right)` |  |
+| `render_filter` | `(expr, entity, pg_type_of, w: ParamWriter, base_ref: str) -> str` | Render one filter expression node to SQL. `pg_type_of(key)` resolves the |
+| `render_where` | `(filters, deleted_mode, has_deleted_at, w: ParamWriter, entity, pg_type_of, base_ref: str)` | deleted composition first, then the filter chain — mirrors renderWhere: |
+| `secured_keys_of` | `(entity) -> set` | The secured column property keys of an entity decl — empty for entities |
+
+## `primebrick_dal.reason_companions`
+
+reason_companions.py — the @ReasonOf companion auto-derivation (W-RSN.2).
+
+### `ReasonCompanionBinding(*, owner_table: str, owner_schema: str, owner_entity_name: str, parent_field: str, vocab_decl: EntityDecl, graph_decl: EntityDecl, vocab_entity_name: str, graph_entity_name: str)`
+
+One @ReasonOf binding's full companion facts — recorded at synthesis so the brick mounting glue composes routes/meta/services from ONE object.
+
+| Function | Signature | Description |
+|----------|-----------|-------------|
+| `companion_columns` | `(ns: str, entity_name: str, kind: str) -> list` |  |
+| `companion_meta` | `(ns: str, entity_name: str, decl: EntityDecl, kind: str) -> dict` | The served meta fragment — mirror of the reference companionMeta: |
+| `derive_reason_companion_decls` | `(owner: EntityDecl) -> list` | Synthesize the companion pair for ONE owning entity decl, or derive |
+| `derive_reason_companions` | `(registry) -> list` | Registry-level hook: scan every registered entity decl and collect the |
+| `owner_entity_name_of` | `(decl: EntityDecl) -> str` | The owner's wire entityName — class-derived exactly like the reference |
+| `reason_graph_table_name` | `(owner_table: str, parent_field: str) -> str` |  |
+| `reason_vocabulary_table_name` | `(owner_table: str, parent_field: str) -> str` | Deterministic companion table names — the derivation contract the DDL |
+| `v_graph_body` | `(raw, entity_name: str, is_update: bool) -> dict` | Graph row (L1): code + sort + condition(nullable jsonb) + value(jsonb). |
+| `v_vocab_body` | `(raw, entity_name: str, is_update: bool) -> dict` | Vocabulary row (L2): code + label_key + sort — the DictEntityBase |
+
+## `primebrick_dal.schema_diff.compare`
+
+compare.py — python port of schema-snapshot.ts compareSnapshots: compare
+
+| Function | Signature | Description |
+|----------|-----------|-------------|
+| `compare_snapshots` | `(entity_snap: dict, db_snap: dict) -> dict` |  |
+
+## `primebrick_dal.schema_diff.emit`
+
+emit.py — python port of emit-sql-patch.ts: patch emitter v2 —
+
+| Function | Signature | Description |
+|----------|-----------|-------------|
+| `build_sql_patch_from_meta_diff` | `(entity_snap: dict, diff: dict) -> str` | Best-effort SQL to move the TARGET database toward entity intent. |
+
+## `primebrick_dal.schema_diff.entity_snapshot`
+
+entity_snapshot.py — python port of build-entity-snapshot.ts: the canonical
+
+| Function | Signature | Description |
+|----------|-----------|-------------|
+| `build_entity_snapshot` | `(metas, generated_at: str) -> dict` | Canonical entity-intent snapshot. Input: iterable of persistence metas |
+
+## `primebrick_dal.schema_diff.rename_heuristics`
+
+rename_heuristics.py — python port of schema-rename-heuristics.ts:
+
+| Function | Signature | Description |
+|----------|-----------|-------------|
+| `classify_rename_pair` | `(e_meta: dict, d_meta: dict)` | Assigns the single strictest tier that applies, or None if no rule matches. |
+| `find_likely_renames` | `(schema, table, entity_only, database_only, entity_columns, database_columns)` | Greedy 1:1 matching: process tiers 0→n, within each tier stable order, |
+
+## `primebrick_dal.schema_diff.type_normalize`
+
+type_normalize.py — python port of schema-type-normalize.ts: normalize
+
+| Function | Signature | Description |
+|----------|-----------|-------------|
+| `comparable_pg_type` | `(meta: dict) -> str` | Build a stable string for equality checks across entity hints and |
+| `normalize_default_expr` | `(expr)` | Canonicalize a column DEFAULT expression for snapshot comparison. |
+| `types_compatible_for_rename` | `(a: dict, b: dict) -> bool` | True if two metas are 'same enough' for rename pairing (not for strict |
+
+## `primebrick_dal.schema_diff.types`
+
+types.py — python port of schema-types.ts: the shared shapes for entity
+
+| Function | Signature | Description |
+|----------|-----------|-------------|
+| `table_key` | `(schema: str, name: str) -> str` |  |
+
+## `primebrick_dal.schema_domain`
+
+Schema domain — the multi-schema guard + resolution layer, python port.
+
+### `SchemaDomain(schemas: list, shared_tables: list)`
+
+### `SchemaDomainViolationError(message: str, details: dict | None = None)`
+
+Mirror of the reference error: carries js_name + code for the cross-language error vocabulary (testee error projection).
+
+| Function | Signature | Description |
+|----------|-----------|-------------|
+| `configure_connection_session` | `(conn, *, schemas: list | None, statement_timeout_ms: int | None = None, application_name: str | None = None) -> None` | The on-connect session contract, applied to a psycopg connection: |
+| `configure_schema_domain` | `(schemas, shared_tables=None) -> SchemaDomain` | Construction-time validation — verbatim violation vocabulary. |
+| `get_schema_domain` | `() -> SchemaDomain | None` |  |
+| `reset_schema_domain` | `() -> None` | Test hook — clears the configured domain. |
+| `resolve_entity_schema` | `(table_schema=None, table_name=None, fallback='public') -> str` | The pin wins, then the domain primary, then the legacy fallback. |
+
+## `primebrick_dal.sqlgen`
+
+sqlgen.py — SQL generators for the Repository write/read operations.
+
+### `PgTypeCoercion()`
+
+int for integer-typed slots means number-semantics coercion: the value is emitted as float so its wire descriptor is `number` — mirroring the TS reference where the slot IS a JS number.
+
+| Member | Signature | Description |
+|--------|-----------|-------------|
+| `number` | `(v) -> float` |  |
+
+| Function | Signature | Description |
+|----------|-----------|-------------|
+| `build_add` | `(entity: EntityDecl, values: dict, actor: str) -> list` |  |
+| `build_add_many` | `(entity: EntityDecl, rows: list, actor: str) -> list` |  |
+| `build_delete` | `(entity: EntityDecl, match: dict, actor: str) -> list` |  |
+| `build_delete_many` | `(entity: EntityDecl, rows: list, actor: str) -> list` |  |
+| `build_find_all` | `(entity: EntityDecl, include_deleted: bool = False) -> list` |  |
+| `build_find_by_uuid` | `(entity: EntityDecl, uuid: str) -> list` |  |
+| `build_update` | `(entity: EntityDecl, payload: dict, actor: str) -> list` |  |
+| `build_update_many` | `(entity: EntityDecl, rows: list, actor: str) -> list` |  |
+| `generate` | `(entity: EntityDecl, operation: str, args: dict, actor: str) -> list` |  |
+
+## `primebrick_dal.typemap`
+
+typemap.py — pg type mapping (python port of dal-pg type-parsers/column-pg-io
+
+### `DecimalError`
+
+Mirrors the reference error vocabulary — the neg vectors compare the rendered text, so the class name is part of the contract surface.
+
+### `Vector(values)`
+
+pgvector value — a distinct type, never a plain list: the wire plane erases it to an array, but hydration must tell it apart from one.
+
+| Member | Signature | Description |
+|--------|-----------|-------------|
+| `from_text` | `(cls, text: str) -> "'Vector'"` |  |
+| `literal` | `(self) -> str` |  |
+
+| Function | Signature | Description |
+|----------|-----------|-------------|
+| `dec` | `(text) -> Decimal` | decimal constructor with the reference fail-closed vocabulary: |
+| `driver_parse` | `(oid, pg_type: str, wire: str, tz: str | None = None)` | oid-directed wire parse — mirrors ensureTypeParsers behavior. |
+| `hydrate` | `(pg_type: str, value)` |  |
+| `js_number_to_string` | `(f: float) -> str` |  |
+| `to_param` | `(pg_type: str, value)` |  |
+| `to_wire` | `(value)` | The JSON-roundtrip degradation, replicated type by type from the |
+
+## `primebrick_dal.types_uuid`
+
+uuid v7 generation — python mirror of the reference types/uuid.ts.
+
+| Function | Signature | Description |
+|----------|-----------|-------------|
+| `new_uuid_v7` | `() -> str` |  |

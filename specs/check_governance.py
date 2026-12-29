@@ -86,6 +86,23 @@ gitignore = text(".gitignore")
 for entry in ["__pycache__", ".venv", "dist", ".egg-info"]:
     check(entry in gitignore, f".gitignore missing python entry: {entry}")
 
+
+# ─── 5. docs extraction freshness oracle (residual-19 family) ────────────────
+# The API reference is mechanical, never hand-maintained: regenerate in memory
+# and compare bytes — drift fails the commit-time governance run, the same
+# oracle property as fabric-spec extraction. Repair: python tools/extract_api_docs.py
+extractor = ROOT / "tools" / "extract_api_docs.py"
+check(extractor.exists(), "tools/extract_api_docs.py missing — extraction machinery absent")
+if extractor.exists():
+    import subprocess
+    proc = subprocess.run(
+        [sys.executable, str(extractor), "--check"],
+        cwd=str(ROOT), capture_output=True, text=True,
+    )
+    check(proc.returncode == 0,
+          "docs extraction drift — run: python tools/extract_api_docs.py "
+          f"({(proc.stderr or proc.stdout).strip()[:120]})")
+
 # ─── verdict ──────────────────────────────────────────────────────────────────
 if failures:
     print(f"GOVERNANCE RED — {len(failures)} violation(s):")
