@@ -206,9 +206,9 @@ Mirror of the reference error: carries js_name + code for the cross-language err
 
 | Function | Signature | Description |
 |----------|-----------|-------------|
-| `configure_connection_session` | `(conn, *, schemas: list &#124; None, statement_timeout_ms: int &#124; None = None, application_name: str &#124; None = None) -> None` | The on-connect session contract, applied to a psycopg connection: |
+| `configure_connection_session` | `(conn, *, schemas: list \| None, statement_timeout_ms: int \| None = None, application_name: str \| None = None) -> None` | The on-connect session contract, applied to a psycopg connection: |
 | `configure_schema_domain` | `(schemas, shared_tables=None) -> SchemaDomain` | Construction-time validation — verbatim violation vocabulary. |
-| `get_schema_domain` | `() -> SchemaDomain &#124; None` |  |
+| `get_schema_domain` | `() -> SchemaDomain \| None` |  |
 | `reset_schema_domain` | `() -> None` | Test hook — clears the configured domain. |
 | `resolve_entity_schema` | `(table_schema=None, table_name=None, fallback='public') -> str` | The pin wins, then the domain primary, then the legacy fallback. |
 
@@ -256,7 +256,7 @@ pgvector value — a distinct type, never a plain list: the wire plane erases it
 | Function | Signature | Description |
 |----------|-----------|-------------|
 | `dec` | `(text) -> Decimal` | decimal constructor with the reference fail-closed vocabulary: |
-| `driver_parse` | `(oid, pg_type: str, wire: str, tz: str &#124; None = None)` | oid-directed wire parse — mirrors ensureTypeParsers behavior. |
+| `driver_parse` | `(oid, pg_type: str, wire: str, tz: str \| None = None)` | oid-directed wire parse — mirrors ensureTypeParsers behavior. |
 | `hydrate` | `(pg_type: str, value)` |  |
 | `js_number_to_string` | `(f: float) -> str` |  |
 | `to_param` | `(pg_type: str, value)` |  |
