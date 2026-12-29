@@ -180,6 +180,16 @@ def inline(text: str) -> str:
     return mdx_safe(" ".join(text.split()))
 
 
+def cell(text: str) -> str:
+    """Table-cell safety: a raw pipe inside a cell terminates it at the GFM
+    parser level regardless of backtick spans — the cell count shifts and the
+    displaced content breaks the MDX build (measured by the zudoku prova del 9
+    on union-type signatures: `X | None` inside a signature cell). HTML entity
+    renders as a pipe visually and is parser-inert — same escaping family as
+    mdx_safe."""
+    return text.replace("|", "&#124;")
+
+
 def render(data: dict) -> str:
     lines = [
         "---",
@@ -226,14 +236,14 @@ def render(data: dict) -> str:
                 for m in members:
                     desc = inline(m["docstring"].split("\n")[0]) if m["docstring"] else ""
                     m_sig = render_sig(m["signature"]) if m["signature"] else m["kind"]
-                    lines.append(f"| `{m['name']}` | `{m_sig}` | {desc} |")
+                    lines.append(f"| `{m['name']}` | `{cell(m_sig)}` | {cell(desc)} |")
                 lines.append("")
         if functions:
             lines.append("| Function | Signature | Description |")
             lines.append("|----------|-----------|-------------|")
             for sym in functions:
                 desc = inline(sym["docstring"].split("\n")[0]) if sym["docstring"] else ""
-                lines.append(f"| `{sym['name']}` | `{render_sig(sym['signature'])}` | {desc} |")
+                lines.append(f"| `{sym['name']}` | `{cell(render_sig(sym['signature']))}` | {cell(desc)} |")
             lines.append("")
     return "\n".join(lines).rstrip() + "\n"
 
