@@ -130,13 +130,22 @@ def extract() -> dict:
     sys.path.insert(0, str(ROOT / "src"))
     pkg = importlib.import_module(PACKAGE)
     modules = [extract_module(pkg)]
+    failures: list[tuple[str, str]] = []
     pkg_path = Path(pkg.__file__).parent
     for info in sorted(pkgutil.walk_packages([str(pkg_path)], prefix=f"{PACKAGE}."), key=lambda i: i.name):
         try:
             mod = importlib.import_module(info.name)
-        except Exception:
-            continue  # a module that cannot import standalone is not reference surface
+        except Exception as exc:
+            failures.append((info.name, f"{type(exc).__name__}: {exc}"))
+            continue
         modules.append(extract_module(mod))
+    if failures:
+        detail = "; ".join(f"{name} ({err})" for name, err in failures)
+        raise SystemExit(
+            f"extraction FAIL-CLOSED: {len(failures)} module(s) not importable in this environment: "
+            f"{detail} — a silently partial artifact is worse than no artifact: run the extraction "
+            "in the governed dev container with the full sibling geometry (PYTHONPATH spanning the family)."
+        )
     version = getattr(pkg, "__version__", "0.0.0")
     return {
         "extractor": "tools/extract_api_docs.py — stdlib inspect runtime introspection",
