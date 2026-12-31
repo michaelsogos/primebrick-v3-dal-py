@@ -8,7 +8,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "primebrick-dal"
-version = "3.0.1"
+version = "3.0.2"
 description = "Python implementation of the Primebrick data access layer (dal-pg mirror), conformant to primebrick-v3-fabric-spec"
 readme = "README.md"
 license = { text = "MIT" }
