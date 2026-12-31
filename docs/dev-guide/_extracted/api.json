@@ -9,6 +9,103 @@
       "symbols": []
     },
     {
+      "name": "primebrick_dal.authoring",
+      "docstring": "authoring.py — the python brick developer experience: entity authoring in\nthe decorated-class form, mirroring the TS reference mixin composition.\n\n    @entity(\"customer\", schema=\"crm\")\n    class CustomerEntity(Auditable, Deletable):\n        uuid: UUID = key(pg_type=\"uuid\")\n        vat_number: str = column(length=100, nullable=False, unique=True)\n        notes: str | None = column(nullable=True)\n\nThe class body IS the declaration — exactly as the TS reference where\n`class Customer extends Deletable(Auditable(EntityBase))` composes the same\nfacts through decorators. The `@entity` decorator derives the canonical\n`EntityDecl` at class-definition time and pins it on `cls.__entity_decl__` —\nthe SAME object shape the engine consumes today: executor, sqlgen,\nmigrations are untouched consumers.\n\nMirrored facts (doc receipts in the lane plan):\n- assembly order: audit group → deletable group → key columns → domain in\n  declaration order (the production DDL physical order);\n- annotation inference mirrors `entity-ts-to-pg.ts` exactly: str→text,\n  UUID→uuid, int→int8, float→float8, bool→boolean, datetime→timestamptz,\n  date→date, time→time, bytes→bytea, Decimal→numeric, user classes and\n  bare dict/list→jsonb, list[X]→element-base[]; an unmappable annotation\n  throws TypeError AT CLASS DEFINITION — never a silent text column;\n- nullable mirrors the TS `?` semantics: `X | None`/`Optional[X]` implies\n  nullable, a bare annotation is NOT NULL; the explicit spec always wins;\n- semantic storage pins: version→int4, audit stamps→timestamptz/text,\n  actor columns carry ref_entity \"user_profile\" — the TS mixin facts.",
+      "symbols": [
+        {
+          "name": "Auditable",
+          "kind": "class",
+          "signature": "()",
+          "docstring": "Adds created_at/created_by/updated_at/updated_by/version — mirror of\nthe TS `Auditable(EntityBase)` mixin. Does NOT add soft-delete.",
+          "members": []
+        },
+        {
+          "name": "Clonable",
+          "kind": "class",
+          "signature": "()",
+          "docstring": "Adds the immutable clone-audit triple — cloned_from (self-ref to the\nsource record), cloned_at (clone instant), cloned_by (clone actor,\nuser_profile ref). Mirror of the TS `Clonable(EntityBase)` mixin.",
+          "members": []
+        },
+        {
+          "name": "ColumnSpec",
+          "kind": "class",
+          "signature": "(*, pg_type: 'str | None' = None, length: 'int | None' = None, precision: 'int | None' = None, scale: 'int | None' = None, nullable: 'bool | None' = None, unique: 'bool | tuple' = False, key: 'bool' = False, default_sql: 'str | None' = None, identity: 'bool' = False, sql_name: 'str | None' = None, ref_entity: 'str | None' = None, audit: 'str | None' = None, deletable: 'str | None' = None, sequence: 'dict | None' = None, iana_of: 'str | None' = None, write_once: 'bool' = False, write_mode: 'str | None' = None, js_type: 'str | None' = None, calculated: 'str | None' = None, exclude: 'bool' = False, field_secured: 'bool' = False, secured_hot: 'bool' = False, personal_data: 'bool' = False, clone: 'str | None' = None, reason_of: 'str | None' = None)",
+          "docstring": "The marker object `column()`/`key()` place on the class body. Declaration\norder is capture-order — python executes the class body top to bottom.",
+          "members": []
+        },
+        {
+          "name": "Deletable",
+          "kind": "class",
+          "signature": "()",
+          "docstring": "Adds deleted_at/deleted_by — the soft-delete markers, mirror of the\nTS `Deletable(EntityBase)` mixin.",
+          "members": []
+        },
+        {
+          "name": "EntityBase",
+          "kind": "class",
+          "signature": "()",
+          "docstring": "Composition root — empty on purpose, mirror of the TS EntityBase.\n`class CustomerEntity(Auditable, Deletable)` composes capabilities.",
+          "members": []
+        },
+        {
+          "name": "canonical_pg_type",
+          "kind": "function",
+          "signature": "(t: 'str') -> 'str'",
+          "docstring": "Fold alias spellings to canonical names — mirror of canonicalPgType.",
+          "members": []
+        },
+        {
+          "name": "column",
+          "kind": "function",
+          "signature": "(**kwargs) -> 'ColumnSpec'",
+          "docstring": "`vat_number: str = column(length=100, nullable=False, unique=True)` —\nthe domain column specifier. Mirrors TS `@Column({...})` + `@Unique()`.",
+          "members": []
+        },
+        {
+          "name": "derive_entity_decl",
+          "kind": "function",
+          "signature": "(cls, table: 'str | None', schema: 'str | None', unique_indexes: 'list | None' = None) -> 'EntityDecl'",
+          "docstring": "The derivation — runs at class-definition time inside @entity. Every\nannotated field is a column by convention (the TS undecorated-prop rule);\na ColumnSpec overrides/extends the annotation facts.",
+          "members": []
+        },
+        {
+          "name": "entity",
+          "kind": "function",
+          "signature": "(table: 'str | None' = None, *, schema: 'str | None' = None, audit_trail: 'bool' = False, unique_indexes: 'list | None' = None)",
+          "docstring": "`@entity(\"customer\", schema=\"crm\")` — the class decorator. Derives the\ncanonical EntityDecl at class-definition time and pins it on the class:\n`CustomerEntity.__entity_decl__` — one class feeding every consumer,\nexactly like the TS reference decorator chain. `audit_trail=True` is the\nopt-in `@AuditTrail()` mirror: the entity HAS a `<table>_audit` trail.\n`unique_indexes` is the @UniqueIndex class-level mirror (W-UQCOMP.1):\n[{\"name\": ..., \"nulls_not_distinct\": bool?, \"where\": str?, \"alive_only\": bool?}]\n— the nulls/partial semantics of named composite groups.",
+          "members": []
+        },
+        {
+          "name": "is_not_column",
+          "kind": "function",
+          "signature": "() -> 'ColumnSpec'",
+          "docstring": "`scratch: str = is_not_column()` — the field is NOT a column, mirror of\nTS `@IsNotColumn()`: the every-annotation-is-a-column convention is\noverridden explicitly, never silently.",
+          "members": []
+        },
+        {
+          "name": "key",
+          "kind": "function",
+          "signature": "(**kwargs) -> 'ColumnSpec'",
+          "docstring": "`uuid: UUID = key(pg_type=\"uuid\")` — the primary key specifier.\nMirrors TS `@Key()`.",
+          "members": []
+        },
+        {
+          "name": "pg_type_from_annotation",
+          "kind": "function",
+          "signature": "(annotation) -> 'str | None'",
+          "docstring": "Annotation → base pg type — mirror of pgTypeFromAnnotation.\n`None` means unmappable: the caller throws at class definition.",
+          "members": []
+        },
+        {
+          "name": "public_entity",
+          "kind": "function",
+          "signature": "(table: 'str | None' = None)",
+          "docstring": "`@public_entity(\"shared_dict\")` — declares the entity on the cross-service\n`public` schema, mirror of TS `@PublicEntity`.",
+          "members": []
+        }
+      ]
+    },
+    {
       "name": "primebrick_dal.display_template",
       "docstring": "Display-template → SQL renderer for join display projections — byte-faithful\nport of dal-v3 src/query/display-template.ts (W-REFJOIN).\n\n`\"${key}\"` tokens resolve against the joined entity's column metadata and are\nprojected off the join alias; everything else is literal text. The expression\nis NULL when EVERY referenced column is NULL, so the outer\n`COALESCE(expr, <raw col>::text)` fallback (orphan join row, non-uuid actor\nlike `system`) keeps identical semantics to the plain `display_name` column\ncase. A single-token template renders the bare column ref — `COALESCE` needs\nno CASE wrapper.\n\nTemplate keys are validated against the entity's persistence meta at RENDER\ntime (service construction / request-time join composition) — an unknown\n`${key}` is a `ValidationError`, never a runtime `42703`.",
       "symbols": [
@@ -131,6 +228,65 @@
       ]
     },
     {
+      "name": "primebrick_dal.entity_events",
+      "docstring": "Entity-events emission — the governed write path's event vocabulary.\n\nContract truth (measured in golden/events/vectors.json, never assumed):\n\n- one event per affected row, emitted AFTER the write succeeds; a write that\n  throws emits NOTHING (zero-event cases are contractual)\n- create: before=None, after=full row (surrogate id INCLUDED — the event is\n  the internal row truth, unlike the caller-facing projection that drops it),\n  delta = every column as `{new: v}` (no `old` key at all)\n- update/delete/restore: before/after both present, delta = exactly the\n  fields whose values differ, shaped `{old, new}`\n- envelope schema 3; `version` present on auditable entities; `emitted_by`\n  is the write actor; the port stamps service+subject (the repo layer knows\n  neither)\n- fire-and-forget: an emission failure NEVER fails the write\n\nThe emission port is construction-injected (`event_port` on the service) —\nthe direct executor path emits nothing, mirroring the reference where raw\n`dal.add` without a bound port is eventless by construction.",
+      "symbols": [
+        {
+          "name": "EntityService",
+          "kind": "class",
+          "signature": "(conn, meta, *, actor, event_port=None, entity_api_name=None)",
+          "docstring": "The governed write path: executor write + by-construction event\nemission. Mirrors the reference layering — the raw executor emits\nnothing; events exist only through this service with a bound port.\n\nMethods are async because emission is async (nats.py) while the write\nitself is sync psycopg — the write completes first, emission follows,\nits failure is isolated and NEVER crosses into the write outcome.",
+          "members": [
+            {
+              "name": "create",
+              "kind": "method",
+              "signature": "(self, payload: 'dict') -> 'dict'",
+              "docstring": ""
+            },
+            {
+              "name": "delete",
+              "kind": "method",
+              "signature": "(self, uuid_value: 'str', version=None) -> 'dict'",
+              "docstring": ""
+            },
+            {
+              "name": "restore",
+              "kind": "method",
+              "signature": "(self, uuid_value: 'str', version=None) -> 'dict'",
+              "docstring": ""
+            },
+            {
+              "name": "update",
+              "kind": "method",
+              "signature": "(self, uuid_value: 'str', payload: 'dict') -> 'dict'",
+              "docstring": ""
+            }
+          ]
+        },
+        {
+          "name": "build_draft",
+          "kind": "function",
+          "signature": "(*, action: 'str', entity: 'str', uuid_value: 'str', actor: 'str', version, before, after, delta, entities=None) -> 'dict'",
+          "docstring": "The event MINUS service/subject — the port stamps both.",
+          "members": []
+        },
+        {
+          "name": "create_delta",
+          "kind": "function",
+          "signature": "(after: 'dict') -> 'dict'",
+          "docstring": "Every column `{new: v}` — no `old` key, ever (contract shape).",
+          "members": []
+        },
+        {
+          "name": "diff_delta",
+          "kind": "function",
+          "signature": "(before: 'dict', after: 'dict') -> 'dict'",
+          "docstring": "Exactly the fields whose values differ, `{old, new}` — audit-stamp\nfields included when they changed (they always do on a write).",
+          "members": []
+        }
+      ]
+    },
+    {
       "name": "primebrick_dal.entity_registry",
       "docstring": "Entity-service registry — the name→service map behind domain ref display\njoins. Byte-faithful port of dal-v3 src/entity/entity-registry.ts (W-REFJOIN).\n\n`ref_entity` (the @Ref fact) stores the served entity NAME (the same string\nthe wire carries as `ref.entity`), so a ref join needs that name resolved\nback to the target's service facts: its EntityDecl (schema/table/uid) and its\nmaterialized display template — the SAME `resolve_display_template` rule the\nserved meta applies.\n\nRegistration happens inside `make_entity_service` — every entity service\nbuilt through the factory self-registers under the derived api name. The\nbrick's route composition warms every declared entity's display template at\nboot (the register_ref_display sink) so the map is complete before the first\nrequest; a name that never resolves (cross-domain ref, headless entity,\ndivergent naming) simply isn't here and the ref degrades to its raw uuid —\nnever a wrong join, never a boot failure.\n\nThe api-name convention is `PascalName` class minus the trailing `Entity`\nsuffix, camel→snake (`RdjoinCustomerEntity` → `rdjoin_customer`). Authored\napi names follow it by convention; a divergent name degrades to the uuid\nfallback by design.",
       "symbols": [
@@ -153,6 +309,151 @@
           "kind": "function",
           "signature": "(entity, display=None, key=None)",
           "docstring": "Register one service's facts under its api name. `entity` is the\nEntityDecl; `key` is the served wire name when the composition carries it\nexplicitly (the brick truth — python serves entities under declared names),\nthe derived-from-class convention otherwise (the reference derivation,\nbyte-exact). The merge rule is the reference one verbatim: a non-null\ndisplay always lands; a null display NEVER downgrades a template a\nprevious registration already carried (the route-decl registration owns\nthe authored meta's template — a later bare service construction must\nnever wash it away).",
+          "members": []
+        }
+      ]
+    },
+    {
+      "name": "primebrick_dal.entity_service",
+      "docstring": "entity_service.py — the python port of the dal-pg entity-service composition\nlayer (W1.3), measured byte-exact by the entity-list-composition surface.\n\nScope discipline (evidence-based, plan TIC 2026-12-18): the golden exercises\nthe canonical entity family only — pagination coercion, sort resolution +\nfail-closed rejection, search scoping + needle construction, filter\ntranslation, deleted_records coercion, the out-of-range probe and response\nshaping on live PG. Nothing else is ported: no secured/FLE plane, no\nownership, no hooks, no aggregates/calculated, no write ops (the executor\nbelow is already green). The structure mirrors the reference so those planes\ncan grow without reshaping.\n\nReference mirrored: primebrick-dal-v3 src/entity/entity-service.ts\n`makeEntityService` list path (lines 1621-1723) plus its closure helpers —\nevery byte-contractual behavior cited per-function.",
+      "symbols": [
+        {
+          "name": "EntityService",
+          "kind": "class",
+          "signature": "(conn, entity, meta, actor, *, fle_custody=None, event_port=None, entity_api_name=None, display=None, cache_integration=None, _write_lock=None, _event_buffer=None)",
+          "docstring": "The composition object returned by make_entity_service — currently the\nlist surface alone, growing per wave exactly like the reference.",
+          "members": [
+            {
+              "name": "audit",
+              "kind": "method",
+              "signature": "(self, uuid, page, limit)",
+              "docstring": "Audit-trail read — honest-empty for the canonical entity family:\n`test_item` carries audit COLUMNS without a trail table (mirror of\nthe reference boilerplate), so the truthful answer is the empty page.\nThe trail-read plane grows with the first trail-table entity, never\nahead of it."
+            },
+            {
+              "name": "bulk_create",
+              "kind": "method",
+              "signature": "(self, rows, *, actor=None, timeout_ms=None, conflict_keys=None)",
+              "docstring": "Bulk insert — the internal addMany plane (repository.ts:4623-4905).\nNever a wire action — the reference entity-service carries no\nbulkCreate at all; this method is the python-shaped access for\nplatform-internal callers (config batch writes, ingestion, seeds).\n\nThe executor performs the atomic temp-table insert (conflict-\ndetected ERR04/ERR05 pre-write, audit-stamped, FLE-split in-tx);\nrows omitting uuid receive one app-side inside the executor — the\ndivergence-fix that makes the thin  events cover EVERY\ninserted row (never-silent is unconditional; the reference goes\nsilent on uuid-less rows — cross-lane note in DECISIONS). The input\nrow dicts carry their resolved uuid after the call by construction.\n\nReturns {\"received\", \"affected\"} — the reference BulkResult."
+            },
+            {
+              "name": "bulk_delete",
+              "kind": "method",
+              "signature": "(self, items, reasons=None, *, actor=None, timeout_ms=None)",
+              "docstring": "Bulk soft-delete — mirror of the reference service hardDeleteMany/\nbulkDelete layering: the executor performs the atomic temp-table\noperation (all-or-nothing, version-guarded, audited); this layer adds\nthe third act the executor does not carry — one THIN `bulk_delete`\nevent per resolved uuid (before/after/delta null by contract — the\ntemp-table scripts have no RETURNING), every member riding the shared\n`entities` correlation: `batch` (one uuid v7 per operation) +\n`uuids` (the batch's full outcome), so per-uuid trigger bindings keep\nworking inside a bulk write and consumers may collapse the group.\nInside service.transaction the drafts buffer and drain post-COMMIT —\na rolled-back batch never propagates.\n\nitems: [{uuid, version}, ...] — the parsed wire items list (the\nrouter's parse_bulk_items validates shape/cap before this layer);\nreasons are validated by the executor's reason vocabulary exactly\nlike single-row delete. Returns {\"received\", \"affected\"} — the\nreference BulkResult."
+            },
+            {
+              "name": "bulk_purge",
+              "kind": "method",
+              "signature": "(self, items, *, actor=None, timeout_ms=None)",
+              "docstring": "Bulk PHYSICAL delete — mirror of the reference bulkPurge\n(entity-service.ts:1974-1987): anti-orphan over every departing uuid\nBEFORE the write; the executor performs the atomic temp-table\nphysical delete (all-or-nothing, version-guarded, audited, keys\nshredded in-tx — the reference-gap fix); this layer emits one THIN\n`bulk_purge` event per resolved uuid riding the shared `entities`\ncorrelation exactly like the soft twins. Returns {\"received\",\n\"affected\"} — the reference BulkResult.\n\nitems: [{uuid, version}, ...] — strict version per row on auditable\nentities exactly like every bulk machine."
+            },
+            {
+              "name": "bulk_restore",
+              "kind": "method",
+              "signature": "(self, items, reasons=None, *, actor=None, timeout_ms=None)",
+              "docstring": "Bulk restore — the undelete twin of bulk_delete: the executor\nperforms the atomic temp-table operation; this layer emits one THIN\n`bulk_restore` event per resolved uuid riding the shared `entities`\ncorrelation, exactly like the delete twin. Returns the reference\nBulkResult {\"received\", \"affected\"}."
+            },
+            {
+              "name": "bulk_update",
+              "kind": "method",
+              "signature": "(self, items, *, actor=None, timeout_ms=None)",
+              "docstring": "Bulk update — the shared-edit operation: the executor performs\nthe atomic temp-table machine with the FLE interception inside the\nsame transaction (secured values reseal per-row into the ext table);\nthis layer emits one THIN `bulk_update` event per resolved uuid\nriding the shared `entities` correlation — consumers re-read, the\nRAM index self-heals through the W-EV.2 dispatch. Returns the\nreference BulkResult {\"received\", \"affected\"}.\n\nitems: the merged per-row dicts the router builds ({uuid, version,\n...set}) — uniform shape by wire construction."
+            },
+            {
+              "name": "check_exists",
+              "kind": "method",
+              "signature": "(self, conditions)",
+              "docstring": "Unique-probe truth: any row matching the translated conditions.\nconditions arrive as list-filter dicts (`[{field, op, value}]`) — the\nsame vocabulary the write executor's find already consumes."
+            },
+            {
+              "name": "create",
+              "kind": "method",
+              "signature": "(self, body, *, actor=None)",
+              "docstring": ""
+            },
+            {
+              "name": "delete",
+              "kind": "method",
+              "signature": "(self, uuid, version, reasons=None, *, actor=None)",
+              "docstring": ""
+            },
+            {
+              "name": "get",
+              "kind": "method",
+              "signature": "(self, uuid, *, throw_if_not_found=True, deleted_records=None)",
+              "docstring": "The by-uuid door — mirror of entity-service.ts get (line 1747): the\nreference reads through the FULL read composition (projectRead +\ndisplayJoins), never the write-executor find: the row carries the\nactor ref enrichment triplets (created_by_name/_ref_entity/_ref_key …)\nexactly like the list rows, the surrogate id never reaches the wire,\nand secured columns project ciphertext-shaped from the ext join and\nopen at the decrypt edge — a destroyed key absorbing into property\nABSENCE (piece 9 — the shell survives, the person does not)."
+            },
+            {
+              "name": "list",
+              "kind": "method",
+              "signature": "(self, q)",
+              "docstring": ""
+            },
+            {
+              "name": "obliviate_rows",
+              "kind": "method",
+              "signature": "(self, targets, *, actor=None)",
+              "docstring": "Oblivion primitive at the emission-capable layer — the executor\nperforms the physical acts (key destruction + anonymized_at stamping)\nexactly like the reference Repository.obliviateRows; this layer adds\nthe reference's third act the raw executor does not carry: the thin\nper-row entity event — action `update`, NO before/after/delta at all\n(shredded rows are never diffed — subscribers re-read; repository.ts\nobliviateRows step 3). Inside service.transaction the drafts buffer\nand drain post-COMMIT, so the event never precedes its durable write.\n\ntargets: list of {schema, table, uuid} — the executor vocabulary."
+            },
+            {
+              "name": "purge",
+              "kind": "method",
+              "signature": "(self, uuid, version, *, actor=None)",
+              "docstring": "Physical single-row delete — mirror of the reference service purge\n(entity-service.ts:1884-1895): the anti-orphan evaluation runs BEFORE\nthe write exactly like delete (purging a vocabulary row an active\ngraph path answers with is refused ERR14 — the W-RSN.2 ledgered\nfrontier closes here); the executor performs the guarded physical\nDELETE with the FLE shred in the same atomic statement; this layer\nemits the thin `purge` event with the pre-write snapshot diffed\nold→null, exactly like the reference event shape."
+            },
+            {
+              "name": "restore",
+              "kind": "method",
+              "signature": "(self, uuid, version, reasons=None, *, actor=None)",
+              "docstring": ""
+            },
+            {
+              "name": "transaction",
+              "kind": "method",
+              "signature": "(self, fn)",
+              "docstring": "Mirror of the reference `svc.transaction(fn)` (entity-service.ts\n+ the dal.txRunner drain anatomy): fn receives a tx-scoped service\nclone sharing this connection; writes through the clone buffer their\nevent drafts instead of emitting; on COMMIT the buffer drains in\norder through the port, fire-and-forget; on ROLLBACK the clone and\nits buffer die silently — a rolled-back write never propagates.\n\nThe whole block runs under the write lock: physical writes from\nother threads cannot interleave into the open transaction (on the\nshared single connection they physically would), so a direct-emitted\nevent can never describe a write that the rollback erased."
+            },
+            {
+              "name": "update",
+              "kind": "method",
+              "signature": "(self, uuid, body, *, actor=None)",
+              "docstring": ""
+            }
+          ]
+        },
+        {
+          "name": "build_ilike_needle",
+          "kind": "function",
+          "signature": "(raw_text: 'str')",
+          "docstring": "entity-service.ts buildIlikeNeedle — byte-faithful port:\n`%`→`#%`, `_`→`#_`, `#`→`##` (escape-char literals); `\\*`/`\\?` become the\nSQL wildcards `%`/`_` (the escape hatch — measured: unescaped `*`/`?` are\nLITERALS, search/wildcard-star rows=0); a lone `\\` stays literal.\nReturns (needle, true_chars, has_escaped_wildcard).",
+          "members": []
+        },
+        {
+          "name": "evaluate_reason_anti_orphan",
+          "kind": "function",
+          "signature": "(conn, meta, departing_uuids) -> 'None'",
+          "docstring": "The write-path orphaning-prevention of @ReasonOf vocabularies\n(W-RSN.2) — mirror of the reference evaluateReasonAntiOrphan\n(entity-service.ts:569-620). Runs BEFORE any delete of rows of a\nvocabulary companion: for every ACTIVE graph path of the binding,\ncomputes the residual active set the write would leave behind — a path\nfalling from non-empty to zero active reasons blocks the write with\nReasonOrphaningErrorDal (ERR14), atomically, before any row lands.\nLegitimate deletions pass through: subset members with surviving active\nsiblings, partial vocabulary pruning, rows referenced only by inactive\npaths. Unknown value kinds are configuration drift — they neither\nprotect nor block (D7).\n\nReads are active-only by construction (deleted_at IS NULL — the mirror\nof the reference auto-exclusion): rows already inactive never mattered,\nso double-delete cases fall out naturally.",
+          "members": []
+        },
+        {
+          "name": "evaluate_reason_mandates",
+          "kind": "function",
+          "signature": "(conn, meta, destination: 'str', reasons: 'dict | None') -> 'dict'",
+          "docstring": "The reason-mandate evaluation of the write path — mirror of the\nreference entity-service.ts evaluateReasonMandates. Runs BEFORE the write\nin delete/restore (and the bulk twins), evaluates the DESTINATION STATE\nof the watched field (never the operation type), and resolves the reason\nmandate through the auto-derived companion entities:\n\n- none  — the destination state mandates no reason: a provided one is\n          refused (writes must not silently absorb meaningless input).\n- fixed — the graph fixes the vocabulary entry: silent enrichment, the\n          write rides with it, no caller interaction needed.\n- ask   — the graph requires the caller to choose: missing or foreign\n          reasons are refused; the write NEVER happened.\n\nReturns the enriched reasons map (never mutates the caller's dict).",
+          "members": []
+        },
+        {
+          "name": "js_iso",
+          "kind": "function",
+          "signature": "(dt: 'datetime') -> 'str'",
+          "docstring": "entityDateToApiIso — JS Date.prototype.toISOString semantics: UTC,\nmillis precision (microseconds truncated — JS Dates cannot hold them), Z.",
+          "members": []
+        },
+        {
+          "name": "make_entity_service",
+          "kind": "function",
+          "signature": "(conn, entity=None, meta=None, actor=None, schema=None, *, fle_custody=None, event_port=None, entity_api_name=None, display=None, cache_integration=None)",
+          "docstring": "The composition factory — mirror of `dal.entityService(cfg)`. The python\nport takes the raw psycopg connection directly (the testee owns search_path\nand lifecycle); entity + meta are mandatory construction facts — without\nthem the search scope and sortable universe cannot derive (the reference\nthrows the same class of construction error). event_port is the sync\nfire-and-forget emission binding (W-EV.1) — without it every write is\neventless by construction, exactly like the reference WriteOptions.\n`display` (W-REFJOIN) is the entity's OWN display template\n(`\"${name} (${code})\"` syntax) — the fact every OTHER entity's @Ref join\nrenders its `<col>_name` projection off; validated against the entity's\ncolumns at construction, never at some later request.",
           "members": []
         }
       ]
@@ -194,6 +495,495 @@
           "kind": "class",
           "signature": "",
           "docstring": "Wire-envelope guard failure — 400. Code VALIDATION.",
+          "members": []
+        }
+      ]
+    },
+    {
+      "name": "primebrick_dal.executor",
+      "docstring": "executor — the write-path execution engine of the python DAL.\n\nOrchestrates the behavioral write contract measured by the fabric-spec\nwrite-path surface: single-row add/update/delete/restore through psycopg on\nreal PostgreSQL, with audit stamping, optimistic version guards, unique\nconflict enforcement, delta computation and audit-trail writes.\n\nThe contract source is NEVER this file: it is\n`primebrick-v3-fabric-spec/golden/write-path/vectors.json` plus the reference\nsemantics documented in `registry/divergence/`. Design invariants:\n\n- clock values are server-side (`clock_timestamp()` inline), never client;\n- PG error text propagates bare (`diag.message_primary`), never decorated;\n- typed client errors carry the exact reference vocabulary and codes;\n- the returned projection drops the surrogate `id` and follows declaration\n  order — key order is contract.",
+      "symbols": [
+        {
+          "name": "BulkTimeoutErrorDal",
+          "kind": "class",
+          "signature": "",
+          "docstring": "Common base class for all non-exit exceptions.",
+          "members": []
+        },
+        {
+          "name": "MatchSelectorErrorDal",
+          "kind": "class",
+          "signature": "",
+          "docstring": "Common base class for all non-exit exceptions.",
+          "members": []
+        },
+        {
+          "name": "MissingVersionErrorDal",
+          "kind": "class",
+          "signature": "",
+          "docstring": "Common base class for all non-exit exceptions.",
+          "members": []
+        },
+        {
+          "name": "MultipleRowsErrorDal",
+          "kind": "class",
+          "signature": "",
+          "docstring": "Common base class for all non-exit exceptions.",
+          "members": []
+        },
+        {
+          "name": "NotFoundErrorDal",
+          "kind": "class",
+          "signature": "",
+          "docstring": "Common base class for all non-exit exceptions.",
+          "members": []
+        },
+        {
+          "name": "OptimisticLockErrorDal",
+          "kind": "class",
+          "signature": "",
+          "docstring": "Common base class for all non-exit exceptions.",
+          "members": []
+        },
+        {
+          "name": "ReasonOrphaningErrorDal",
+          "kind": "class",
+          "signature": "",
+          "docstring": "The write-path orphaning-prevention refusal (W-RSN.2) — mirror of the\nreference ReasonOrphaningError: deleting vocabulary rows would orphan an\nACTIVE reason-graph path (the batch removes the last active reason the\npath can answer with). Extends ValidationError exactly like the\nreference — an orphaning write IS a validation failure, refused before\nany row lands; the stable ERR14 code is what the wire/FE branches on.",
+          "members": []
+        },
+        {
+          "name": "RecordVanishedErrorDal",
+          "kind": "class",
+          "signature": "",
+          "docstring": "Common base class for all non-exit exceptions.",
+          "members": []
+        },
+        {
+          "name": "UnknownColumnErrorDal",
+          "kind": "class",
+          "signature": "",
+          "docstring": "Common base class for all non-exit exceptions.",
+          "members": []
+        },
+        {
+          "name": "ValidationErrorDal",
+          "kind": "class",
+          "signature": "",
+          "docstring": "Common base class for all non-exit exceptions.",
+          "members": []
+        },
+        {
+          "name": "WriteColumn",
+          "kind": "class",
+          "signature": "(name, pg_type='text', role=None, unique=False, key=False, field_secured=False, reason_of=None, unique_group=None, default_sql=None, seq_bound=None, length=None, write_mode=None)",
+          "docstring": "",
+          "members": []
+        },
+        {
+          "name": "WriteEntityMeta",
+          "kind": "class",
+          "signature": "(entity_class, table, schema, columns, domain_order, audit_trail=True, reason_vocabulary_of=None, unique_indexes=None)",
+          "docstring": "Declaration-order column inventory with audit roles — the python\nmirror of the reference persistence meta for the write path.",
+          "members": [
+            {
+              "name": "by_name",
+              "kind": "method",
+              "signature": "(self, name)",
+              "docstring": ""
+            },
+            {
+              "name": "col",
+              "kind": "method",
+              "signature": "(self, role)",
+              "docstring": ""
+            },
+            {
+              "name": "qualified",
+              "kind": "property",
+              "signature": "",
+              "docstring": ""
+            },
+            {
+              "name": "unique_conflict_groups",
+              "kind": "method",
+              "signature": "(self)",
+              "docstring": "Mirror of the reference uniqueConflictGroups\n(repository.ts:2485-2508): named composite groups ordered by member\norder, bare-unique columns as auto single groups named after the\ncolumn sqlName (byte-stable regression — the singles report exactly\nwhat the pre-composite plane reported)."
+            },
+            {
+              "name": "unique_domain",
+              "kind": "property",
+              "signature": "",
+              "docstring": ""
+            }
+          ]
+        },
+        {
+          "name": "apply_write_only_audit_delta",
+          "kind": "function",
+          "signature": "(meta, delta, touched_props)",
+          "docstring": "Mirror of repository.ts applyWriteOnlyAuditDelta (arch-object-storage\nlane, ratified): the change is evidence — the write-only key stays in the\ndelta as bare fact-of-change, but the VALUES never persist at-rest, not\neven ciphertext: no legitimate reader will ever exist for a never-readable\ncolumn, so preserving any representation is pure risk surface. Keys the\nRETURNING exclusion kept out of the row-derived delta are re-added as\nbare facts when the write actually touched them.",
+          "members": []
+        },
+        {
+          "name": "bigint_to_number",
+          "kind": "function",
+          "signature": "(val)",
+          "docstring": "Mirror of the reference delta conversion: bigint→number when safe,\ndecimal-string when precision would be lost; recursive in containers;\ndatetimes become JS-ISO strings (jsonb can only carry json values).",
+          "members": []
+        },
+        {
+          "name": "build_read_select",
+          "kind": "function",
+          "signature": "(meta: 'WriteEntityMeta', *, filters=None, sorting=None, deleted_records=None, limit=None, offset=None, include_total_window=False, exists=False)",
+          "docstring": "One SELECT builder for every read op — (sql, vals) with $n placeholders\ntranslated at the execution seam like the write side.",
+          "members": []
+        },
+        {
+          "name": "calculate_delta",
+          "kind": "function",
+          "signature": "(old: 'dict', new: 'dict') -> 'dict'",
+          "docstring": "Per-key {old,new} over the keys of `new`; a key enters the delta when\nits json serialization differs. Keys absent in `old` carry only `new`\n(the reference drops undefined values at serialization time).",
+          "members": []
+        },
+        {
+          "name": "calculate_delta_with_forced",
+          "kind": "function",
+          "signature": "(old: 'dict', new: 'dict', force_fields) -> 'dict'",
+          "docstring": "",
+          "members": []
+        },
+        {
+          "name": "execute_add",
+          "kind": "function",
+          "signature": "(conn, meta: 'WriteEntityMeta', payload: 'dict', actor: 'str', *, fle_custody=None) -> 'dict'",
+          "docstring": "W-SEQNOW.1 — seq-bound columns force the transaction envelope exactly\nlike the reference (repository.ts:2183-2196): the counter claim and the\nentity write are ONE atomic unit — a failing write rolls the range back,\nno holes no doubles. psycopg transaction() nests as a SAVEPOINT inside a\ncaller's transaction — the same join-inline semantics as the reference\ntx-bound path. Resolution mutates the payload copy BEFORE key derivation:\nan omission-allocated column becomes a plain rendered literal, indistinct\nfrom user input for everything downstream.",
+          "members": []
+        },
+        {
+          "name": "execute_add_many",
+          "kind": "function",
+          "signature": "(conn, meta: 'WriteEntityMeta', rows: 'list', actor: 'str', *, fle_custody=None, timeout_ms=None, conflict_keys=None) -> 'dict'",
+          "docstring": "Bulk insert — byte-faithful port of the reference addMany\n(repository.ts:4623-4905) for the unique domain python can declare\ntoday (single-column uniques — composite groups ride the matchBy\nfrontier).\n\nrows: list of dicts — partial entities. The key set derives from the\nFIRST row's present keys exactly like the reference; missing keys in\nlater rows read as null (the reference `rec[k] ?? null`).\n\nAnatomy (mirror of the reference):\n1. uuid v7 — app-injected uuids validate typed BEFORE any write.\n   DIVERGENCE-FIX (ledgered, cross-lane note in DECISIONS): rows\n   omitting uuid receive one app-side here, so the bulk_create events\n   cover EVERY inserted row — the reference emits events only for\n   input-carried uuids and goes silent on the common path, violating\n   the ratified never-silent doctrine. The DB default stays as the\n   backstop for direct SQL; the byte-level divergence materializes\n   only in the defaulting path, never when the caller injects.\n2. FLE interception — per-row base/secured partition; secured bytes\n   NEVER enter the temp table (the base row physically cannot carry\n   them); seal + ext write ride the SAME transaction as the insert —\n   never an orphan key of a failed write.\n3. Temp-table machine — CREATE TEMP TABLE ON COMMIT DROP AS SELECT …\n   WHERE false (types derive FROM THE REAL TABLE); batched payload\n   staging with audit columns inline (created/updated_at\n   clock_timestamp(), created/updated_by the actor, version 1);\n   conflict detection as ONE set-based join over the unique domain —\n   pg_raise ERR04 (any conflict on a live row) / ERR05 (every conflict\n   soft-deleted) with up to 10 offenders in DETAIL aborts the whole\n   transaction before any write; one INSERT … SELECT final write.\n4. No audit rows — the reference addMany carries NONE (measured\n   asymmetry with the single add; conformance is exact).\n\nReturns {\"received\", \"affected\"} — the reference BulkResult.",
+          "members": []
+        },
+        {
+          "name": "execute_delete",
+          "kind": "function",
+          "signature": "(conn, meta: 'WriteEntityMeta', payload: 'dict', actor: 'str') -> 'dict'",
+          "docstring": "",
+          "members": []
+        },
+        {
+          "name": "execute_delete_many",
+          "kind": "function",
+          "signature": "(conn, meta: 'WriteEntityMeta', matches: 'list', actor: 'str', *, timeout_ms=None, reasons=None) -> 'dict'",
+          "docstring": "Bulk soft-delete — byte-faithful port of the reference deleteMany.\n\nmatches: list of dicts carrying the row identity (`uuid`) and the\ncaller-observed `version` (strict on auditable entities — missing in ANY\nitem refuses the whole batch typed before any write). The operation is\nall-or-nothing: temp-table staging, ambiguity guard (ERR10), stale/\nvanished diagnosis (ERR01/ERR03), one UPDATE ... FROM, race guard on the\naffected count, audit rows atomically in the same transaction, then the\ncaller's layer emits the thin per-row bulk_delete events.\n\nReturns {\"received\", \"affected\"} exactly like the reference BulkResult.",
+          "members": []
+        },
+        {
+          "name": "execute_exists",
+          "kind": "function",
+          "signature": "(conn, meta: 'WriteEntityMeta', *, filters=None, deleted_records=None) -> 'bool'",
+          "docstring": "",
+          "members": []
+        },
+        {
+          "name": "execute_find",
+          "kind": "function",
+          "signature": "(conn, meta: 'WriteEntityMeta', *, filters=None, sorting=None, throw_if_not_found=True, deleted_records=None)",
+          "docstring": "",
+          "members": []
+        },
+        {
+          "name": "execute_find_all",
+          "kind": "function",
+          "signature": "(conn, meta: 'WriteEntityMeta', *, filters=None, sorting=None, deleted_records=None)",
+          "docstring": "",
+          "members": []
+        },
+        {
+          "name": "execute_find_by_id",
+          "kind": "function",
+          "signature": "(conn, meta: 'WriteEntityMeta', id_value, *, throw_if_not_found=True, deleted_records=None)",
+          "docstring": "",
+          "members": []
+        },
+        {
+          "name": "execute_find_by_page",
+          "kind": "function",
+          "signature": "(conn, meta: 'WriteEntityMeta', page: 'int', records_per_page: 'int', *, filters=None, sorting=None, deleted_records=None)",
+          "docstring": "",
+          "members": []
+        },
+        {
+          "name": "execute_find_by_uuid",
+          "kind": "function",
+          "signature": "(conn, meta: 'WriteEntityMeta', uuid_value, *, throw_if_not_found=True, deleted_records=None)",
+          "docstring": "",
+          "members": []
+        },
+        {
+          "name": "execute_hard_delete",
+          "kind": "function",
+          "signature": "(conn, meta: 'WriteEntityMeta', payload: 'dict', actor: 'str') -> 'dict'",
+          "docstring": "Physical single-row delete — mirror of the reference hardDelete:\nguard CTE against multi-match, optimistic version guard with typed\nzero-row disambiguation, audit HARD_DELETE delta (every column\nold→null), and the FLE shred CTE — purging a secured record destroys\nits key in the SAME atomic statement, so a purge can never leave a\ndecryptable orphan behind (piece 9 ratified; data-modifying CTEs share\none snapshot and commit together by construction).",
+          "members": []
+        },
+        {
+          "name": "execute_hard_delete_many",
+          "kind": "function",
+          "signature": "(conn, meta: 'WriteEntityMeta', matches: 'list', actor: 'str', *, timeout_ms=None) -> 'dict'",
+          "docstring": "Bulk PHYSICAL delete — mirror of the reference hardDeleteMany: same\nTEMP TABLE strategy as deleteMany but emits DELETE FROM … USING tmp\ninstead of the soft-delete UPDATE. All-or-nothing: ambiguity/version\nraces roll back typed before any write.\n\nREFERENCE-GAP FIX (ledgered in the lane plan): the reference bulk body\ncarries NO fle shred (single-only, repository.ts:4303-4315) — a bulk\npurge of secured rows would leave decryptable orphans, violating the\nratified piece-9 invariant. This port shreds the keys of every matched\nsubject inside the same transaction, always.",
+          "members": []
+        },
+        {
+          "name": "execute_restore",
+          "kind": "function",
+          "signature": "(conn, meta: 'WriteEntityMeta', payload: 'dict', actor: 'str') -> 'dict'",
+          "docstring": "",
+          "members": []
+        },
+        {
+          "name": "execute_restore_many",
+          "kind": "function",
+          "signature": "(conn, meta: 'WriteEntityMeta', matches: 'list', actor: 'str', *, timeout_ms=None, reasons=None) -> 'dict'",
+          "docstring": "Bulk restore — byte-faithful port of the reference restoreMany.\n\nThe undelete twin of execute_delete_many: same atomic temp-table\ndiscipline, the SET clause CLEARS the deletable stamps (deleted_at/\ndeleted_by to NULL), re-stamps the audit columns and increments the\nversion; the audit rows carry the RESTORE action. The reference applies\nthe update to every matched row regardless of its current deletion\nstate — restoring a live row re-stamps it (version+1, audit row) and\nthat IS the contract, mirrored verbatim.\n\nmatches: list of {uuid, version} — strict version guard on auditable\nentities exactly like the delete twin. Returns {\"received\", \"affected\"}.",
+          "members": []
+        },
+        {
+          "name": "execute_update",
+          "kind": "function",
+          "signature": "(conn, meta: 'WriteEntityMeta', payload: 'dict', actor: 'str', *, fle_custody=None) -> 'dict'",
+          "docstring": "W-SEQNOW.1 — same envelope as execute_add (reference repository.ts\n:3509-3526): seq directives on update reallocate explicitly in-transaction;\nabsent seq columns never re-allocate; raw literals are rejected before any\nwrite. Resolution mutates the payload copy before field derivation.",
+          "members": []
+        },
+        {
+          "name": "execute_update_many",
+          "kind": "function",
+          "signature": "(conn, meta: 'WriteEntityMeta', rows: 'list', actor: 'str', *, fle_custody=None, timeout_ms=None) -> 'dict'",
+          "docstring": "Bulk update — byte-faithful port of the reference updateMany.\n\nrows: list of dicts carrying the row identity (`uuid`), the caller-\nobserved `version` and the field values to write. The wire contract\nmerges one shared `set` into every item — uniform shape by construction;\ndirect callers with mixed shapes read missing keys as null exactly like\nthe reference (`rec[k] ?? null`).\n\nAnatomy (mirror of the reference):\n1. FLE interception — rows carrying secured values are partitioned\n   base/secured per row; rows updating ONLY secured fields skip the base\n   machine entirely but still reseal. The reseal runs inside the SAME\n   transaction as the base write — one commit, one truth.\n2. The temp-table machine — update columns derive from the first row's\n   keys (identity props and version excluded); values staged per row\n   with the audit columns inline (updated_at clock_timestamp(),\n   updated_by the actor); one UPDATE ... FROM with SET col = tmp.col;\n   ambiguity/stale/race guards identical to the delete/restore twins;\n   audit rows UPDATE atomically (delta excludes created_* AND\n   deleted_* — the reference's update-specific filter).\n3. Unique conflicts carry no dedicated bulk diagnosis in the reference\n   either — PG raises 23505 mid-transaction, everything rolls back, the\n   wire mapper types it (ERR04/ERR05 409). Honest by construction.\n\nReturns {\"received\", \"affected\"} — the reference BulkResult.",
+          "members": []
+        },
+        {
+          "name": "hydrate_row",
+          "kind": "function",
+          "signature": "(meta: 'WriteEntityMeta', raw_row: 'dict') -> 'dict'",
+          "docstring": "Full-row projection in select-list order (declaration order by\nconstruction), surrogate id INCLUDED — reads return complete rows.\nUnknown keys pass through unchanged (window totals, join/expr\nprojections carry no entity-column contract) — the reference rule.",
+          "members": []
+        },
+        {
+          "name": "hydrate_value",
+          "kind": "function",
+          "signature": "(col, value)",
+          "docstring": "Entity-level hydration funnel — the read twin of pgValueToJsValue.\nContract pins: uuid objects stringified (driver divergence documented in\nW2); date columns hydrate as ISO strings, NEVER datetime (the reference\npin — date is not a Date); everything else passes through driver-native\n(Decimal for numeric, datetime for timestamptz, dict for jsonb) — the\ndescriptor tagging is the testee projection's concern.",
+          "members": []
+        },
+        {
+          "name": "js_iso",
+          "kind": "function",
+          "signature": "(dt: 'datetime') -> 'str'",
+          "docstring": "JS Date#toISOString mirror: UTC, milliseconds exactly 3 digits, Z suffix.",
+          "members": []
+        },
+        {
+          "name": "obliviate_rows",
+          "kind": "function",
+          "signature": "(conn, targets, *, actor: 'str')",
+          "docstring": "Oblivion primitive (piece 9 ratified — crypto-shredding), mirror of the\nreference `Repository.obliviateRows` (repository.ts:673): the platform\nprovides the batch-destroy primitive, target-set-agnostic; the DOMAIN op\nresolves the ownership chain and owns the transaction boundary. For every\ntarget row, two SQL acts on this channel:\n\n1. key destruction — indiscriminate per-row shredding: the per-record key\n   dying evaporates every secured value of the row together, by physics.\n   `UPDATE crypto_keys SET wrapped_dek = NULL, destroyed_at = now()` —\n   the guard `destroyed_at IS NULL` makes repeat runs no-ops on the key\n   row; rows whose key never existed (no secured writes yet) are\n   legitimate no-ops — the UPDATE simply matches nothing.\n2. anonymized_at stamping with the concurrency-coherent version bump —\n   soft-deleted rows are targets like any other: the trash is not\n   oblivion.\n\nThe primitive runs on the caller's channel exactly like the reference:\ninside a caller-managed transaction the acts join it atomically; on an\nautocommit channel each statement is its own commit. RAM-index coherence\nis NOT this layer's concern — exactly like the reference obliviateRows,\nwhich never touches the index: the eviction rides the thin entity event\n(the reference's third act) through the emission-capable service layer —\n`EntityService.obliviate_rows` — buffering inside the transaction and\ndraining post-COMMIT (W-EV.1/W-EV.2). Post-commit the handler refetches\nthe row, finds the secured values absent by physics, and drops the index\nentries — a rolled-back oblio emits nothing and the index never lies,\nclosing the rollback corner the pre-events eager eviction carried.\nDirect executor use without the service layer (the conformance testee)\nmeasures the SQL facts only, mirroring the reference primitive exactly.",
+          "members": []
+        },
+        {
+          "name": "resolve_actor_name",
+          "kind": "function",
+          "signature": "(conn, actor: 'str')",
+          "docstring": "Textual actors carry themselves; uuid-shaped actors would resolve\nthrough user_profiles — the v1 contract surface uses textual actors only\n(the profile-resolution path is a ledgered W3+ question).",
+          "members": []
+        },
+        {
+          "name": "resolve_reason_sets",
+          "kind": "function",
+          "signature": "(meta: 'WriteEntityMeta', reasons)",
+          "docstring": "The @ReasonOf write-wiring resolution — mirror of the reference\nresolveReasonSets (repository.ts:112-145). Keys of the write-options\nreasons map are SOURCE FIELD sqlNames; each resolves to the derived\nreason column via the declared binding (col.reason_of). Fail-closed: a\nkey with no binding on the entity is a construction error, never a\nsilent no-op — the caller must KNOW the reason was stored.",
+          "members": []
+        },
+        {
+          "name": "shape_result",
+          "kind": "function",
+          "signature": "(meta: 'WriteEntityMeta', raw_row: 'dict') -> 'dict'",
+          "docstring": "The returned projection: declaration order, surrogate id EXCLUDED —\nkey order is contract. Values carry driver-native python types; the\ndescriptor tagging is the testee's projection concern.",
+          "members": []
+        },
+        {
+          "name": "write_audit_row",
+          "kind": "function",
+          "signature": "(conn, meta: 'WriteEntityMeta', *, entity_id, entity_uuid, action, changed_by, version, delta)",
+          "docstring": "Mirror of makeTableAuditPort: a plain INSERT into `<table>_audit` with\nchanged_at stamped server-side via clock_timestamp(). entity_id is omitted\nentirely when None (uuid-PK entities drop the column). The write is GATED\non the entity carrying the trail at all (meta.audit_trail) — mirror of the\nreference `@AuditTrail()` decorator gating: audit-columned entities without\na trail table write nothing (W2.2, the boilerplate test_item shape).",
+          "members": []
+        },
+        {
+          "name": "write_meta_from_decl",
+          "kind": "function",
+          "signature": "(decl)",
+          "docstring": "Derive the write-path meta from an EntityDecl — the single-declaration\nconvergence (W2.2): the brick declares the entity ONCE in the decl\nvocabulary and both planes derive. The TS reference reaches the same\nfact pattern through the decorator chain — one class feeding every\nconsumer; python states the derivation explicitly.\n\nRole mapping — the audit/deletable discriminant strings ARE the write\nroles by construction (created_at/created_by/updated_at/updated_by/\nversion/deleted_at/deleted_by); the surrogate key takes `id` unless it\nIS the uuid column (uuid-keyed entities match writes on uuid).\n\nColumn ordering — RUNTIME-plane truth, frozen by the write-path golden:\nthe entity's own columns first in declaration order (keys then domain),\naudit infrastructure appended, deletable last. This is NOT the physical\nDDL order the decl carries (audit-first) — the reference has the same\ntwo-plane split, and `shape_result` serializes rows in meta order, so\nthis ordering IS the wire contract, byte-level.\n\nversion pg_type — the runtime plane carries the bigint flavor (golden-frozen:\nresult rows tag version as a bigint descriptor) even though the physical\nDDL pin stays int4 — the reference's own two-plane divergence, mirrored.",
+          "members": []
+        }
+      ]
+    },
+    {
+      "name": "primebrick_dal.field_read_path",
+      "docstring": "FLE read-path helpers — the decrypt edge, python mirror of\ndal-v3/src/crypto/field-read-path.ts (W-FLE.4).\n\nRepository reads return ciphertext-shaped rows always; the transition to\nplaintext happens ONCE, transparently, role-independent, at the entity-service\nedge — structurally after the cache boundary (python carries no cache plane\nyet, so the edge placement is trivially post-cache). Display decrypt is\npage-bounded by platform design (single-record or paged reads).\n\nSync-shaped like the write path (W-FLE.3): psycopg is synchronous, the\ncustody port is synchronous — the mirror is mechanical, never async-dressed.",
+      "symbols": [
+        {
+          "name": "deserialize_secured_scalars_in_place",
+          "kind": "function",
+          "signature": "(rows, secured_prop_keys, pg_type_by_prop_key)",
+          "docstring": "Restore typed scalars in place after the decrypt edge — rows already\nopened by open_rows_secured_in_place. Still-ciphertext values never parse;\nlegacy plaintext shapes that predate the typed contract survive as strings\non parse failure.",
+          "members": []
+        },
+        {
+          "name": "open_rows_secured_in_place",
+          "kind": "function",
+          "signature": "(*, schema, rows, secured_prop_keys, custody, execute)",
+          "docstring": "Open every ciphertext secured value in place. Null stays null (clear\nstate, never sealed-null); non-ciphertext values pass through untouched\n(legacy/migration shapes are a data concern, never re-sealed here).\nFail-closed: ciphertext present without a custody port throws — ciphertext\nmust NEVER travel further down the wire pipeline.\n\nMirror notes:\n- the subject is the row's uuid — the per-record key identity;\n- a destroyed key renders the secured properties ABSENT (erasure by\n  physics): not null, not sentinel — the keys leave the row entirely\n  and the row survives as a business shell;\n- `execute` is the driver-native psycopg channel the custody resolution\n  consumes (same shape the write path shares).",
+          "members": []
+        },
+        {
+          "name": "row_carries_ciphertext",
+          "kind": "function",
+          "signature": "(row: dict, secured_prop_keys) -> bool",
+          "docstring": "Whether a hydrated row carries any ciphertext-shaped secured value.",
+          "members": []
+        }
+      ]
+    },
+    {
+      "name": "primebrick_dal.field_write_path",
+      "docstring": "Field write-path + key-custody port vocabulary — python mirror of the\nreference crypto/field-write-path.ts and crypto/field-key-custody.ts\n(W-FLE.3). One module because the two reference files are a single contract:\nthe port seam plus the pure mechanics of the payload split.\n\nPhysics (piece 4 ratified, mirrored verbatim):\n\n- the split partitions the payload: secured columns NEVER enter the base\n  INSERT column list — the base row physically cannot carry them\n  (enforcement-by-construction, not discipline);\n- sealing happens app-side BEFORE any SQL parameter exists — plaintext never\n  transits PG staging, temp tables included;\n- the ext row write joins the caller's transaction through the same query\n  channel — key row + base row + ext row commit atomically.\n\nNull semantics (piece 4.7): a key ABSENT from the payload is untouched;\npayload null = clear-value — no key consumed, the ext column carries NULL\nwith the same relational meaning.\n\nValue typing (piece M5.0): strings seal raw — the crypto envelope never\nversioned value encodings. Non-string scalars (int/float/bool) seal as their\next-json serialization; the read path deserializes driven by the column\ntype from meta, never by envelope sniffing. Objects/arrays are not valid\nsecured scalar values — a constructive ValidationError, never a silent\ncoercion.\n\nThe execute channel — the tx-scoped query channel shared by the custody\nport and the ext write — speaks DRIVER-NATIVE psycopg vocabulary: `%s`\npositional placeholders, params as a list, rows returned as a list. This is\nthe python mirror of the reference `(sql, params) => rows` pg channel,\nwhere `$n` is pg-native; the shipped MeshDekCustody (sdk-py) already speaks\n`%s` — one channel, zero translation seams.\n\npython key naming — the reference splits propertyKey/sqlName because TS\nentities rename columns through decorators. The python data-model doctrine\nsnake_case-everywhere forbids DTO renaming: payload keys ARE column names.\nThe partition therefore carries a single name per entry.",
+      "symbols": [
+        {
+          "name": "FleCustodyNotConfiguredError",
+          "kind": "class",
+          "signature": "",
+          "docstring": "The write-path found secured columns but no custody port was injected\nat bootstrap — fail-closed by construction: sealing is impossible, so\nthe write is impossible. Codified for the RFC7807 surface.",
+          "members": []
+        },
+        {
+          "name": "FleKeyDestroyedError",
+          "kind": "class",
+          "signature": "",
+          "docstring": "The subject's DEK was destroyed (crypto-shredding — piece 9): every\nciphertext of the subject is permanently unreadable BY PHYSICS. Read\npaths absorb this into property absence — erased means the property does\nnot exist on the wire, for anyone: never an error surface, never a\nsentinel value.",
+          "members": []
+        },
+        {
+          "name": "FleSubjectRequiredError",
+          "kind": "class",
+          "signature": "",
+          "docstring": "The write-path was asked to touch secured columns without the row\nsubject (piece 4 Q4.1 ratified: uuid v7 is the total applicative\nidentity — updates touching secured fields must carry uuid in the\npayload identity; a constructive error, never a silent pre-read).",
+          "members": []
+        },
+        {
+          "name": "is_fle_key_destroyed",
+          "kind": "function",
+          "signature": "(err) -> bool",
+          "docstring": "Structural recognition — isinstance is unreliable across duplicated\nmodule instances; the codified shape is the contract.",
+          "members": []
+        },
+        {
+          "name": "open_sealed_values",
+          "kind": "function",
+          "signature": "(dek: bytes, by_name: dict) -> dict",
+          "docstring": "Open a ciphertext map back to plaintext — clone-source decoding. Null\nstays null (clear-value); ciphertext opens under the source DEK.",
+          "members": []
+        },
+        {
+          "name": "partition_secured_keys",
+          "kind": "function",
+          "signature": "(meta, keys: list) -> tuple",
+          "docstring": "Partition the write keys: secured columns out of the base funnel.\nReturns (base_keys, secured) where secured is a list of (name, value-free)\nentries in payload order — values stay in the payload dict, never copied.\nThe caller passes the already-validated key list — unknown keys never\nreach here.",
+          "members": []
+        },
+        {
+          "name": "read_ext_row",
+          "kind": "function",
+          "signature": "(schema: str, table_name: str, subject: str, secured_names: list, execute) -> dict",
+          "docstring": "Read the ext row ciphertexts — the clone re-seal source (piece 4.6):\nopen with the SOURCE subject key, never a ciphertext copy.",
+          "members": []
+        },
+        {
+          "name": "seal_secured_values",
+          "kind": "function",
+          "signature": "(schema: str, subject: str, secured: list, payload: dict, custody, execute) -> dict",
+          "docstring": "Seal the secured values under the subject's DEK — one resolution per\nwrite, one seal per non-null value. Null is clear-value: carried as null,\nnever sealed. Returns {column_name: ciphertext-or-None} — the shape the\naudit delta carries (piece 7: audit porta ciphertext) and the ext row\nphysically stores. Sealing is the SAME operation for both — one seal per\nvalue, one iv, zero divergence possible.",
+          "members": []
+        },
+        {
+          "name": "write_ext_row",
+          "kind": "function",
+          "signature": "(schema: str, table_name: str, subject: str, sealed: dict, execute) -> None",
+          "docstring": "Upsert the ext row — `<schema>.<table>_pii (entity_uuid, <cols…>)`.\nUpsert uniformly: create writes a fresh row, update may touch secured\nfields of a row whose ext row never existed — one shape, zero branching.\nRuns on the caller's query channel (tx-scoped when the write is).",
+          "members": []
+        }
+      ]
+    },
+    {
+      "name": "primebrick_dal.meta_derivation",
+      "docstring": "meta_derivation.py — python port of the TS reference meta-derivation\nmachinery (`getEntityPersistenceMeta`, entity-decorators.ts:1609-2352) plus\nthe decorator-registration semantics the derivation consumes.\n\nThe measured contract (fabric-spec surface `entity-meta-derivation`, 66\nfrozen cases): a language-neutral wire-shaped declaration materializes into\ncolumn registrations + class facts — the SAME facts the TS decorators write\ninto META — and the derivation produces the persistence meta, or refuses\nwith a byte-exact typed error. The refusal plane IS contract: 41 of the 66\nfrozen cases are validation refusals.\n\nStructure mirror:\n- `sequence_bound_uuid` — entity-decorators.ts:910 (sha256 deterministic uuid)\n- `parse_sequence_pattern` — core sequence.ts:114 (the closed grammar gate)\n- `infer_pg_type` — entity-ts-to-pg.ts:228 runtime cascade: explicit pgType\n  wins, then semantic pins, then jsType pin, then the non-authoritative\n  \"text\" fallback (NO annotation inference — annotations are erased at\n  runtime in the reference too); modifiers fold via applyTypeModifiers\n- `materialize_decl` — the fixture's decorator-application semantics in\n  fixture order (entity-meta-derivation-fixture.ts:121-217)\n- `derive_persistence_meta` — the derivation machine itself\n- `serialize_meta` — the fixture's deterministic serializer: recursive\n  key-sorting, None-dropping, bigint tagging {k:\"bigint\",v:digits}\n\nError typing: TS distinguishes TypeError from Error in the frozen messages\n(\"TypeError: …\" vs \"Error: …\"). Python mirrors with TypeError and the\ndedicated `JsError` — the outcome capture formats the prefix from the class.",
+      "symbols": [
+        {
+          "name": "BigIntTag",
+          "kind": "class",
+          "signature": "(digits: 'str')",
+          "docstring": "Marks a python int that plays the TS bigint role — serialized as the\ntagged descriptor {k:\"bigint\",v:decimal-digits} (the M1.5 golden format).",
+          "members": []
+        },
+        {
+          "name": "JsError",
+          "kind": "class",
+          "signature": "",
+          "docstring": "Mirror of TS `new Error(…)` — renders with the \"Error: \" prefix in the\nfrozen outcome, distinct from TypeError.",
+          "members": []
+        },
+        {
+          "name": "canonical_pg_type",
+          "kind": "function",
+          "signature": "(t: 'str') -> 'str'",
+          "docstring": "",
+          "members": []
+        },
+        {
+          "name": "derive_persistence_meta",
+          "kind": "function",
+          "signature": "(spec: '_EntitySpec', table_schema: 'str' = None) -> 'dict'",
+          "docstring": "Mirror of getEntityPersistenceMeta — the full derivation machine.\nInput: the materialized entity spec. Output: the persistence meta dict.\nValidation refusals raise TypeError / JsError with byte-exact messages.",
+          "members": []
+        },
+        {
+          "name": "infer_pg_type",
+          "kind": "function",
+          "signature": "(h: 'dict') -> 'str'",
+          "docstring": "Mirror of inferPgTypeFromEntityColumn on the RUNTIME cascade — no\nannotation ever reaches this plane in the reference (erased at transpile):\nexplicit pgType wins, then semantic pins, then the jsType pin, then the\nnon-authoritative 'text' fallback.",
+          "members": []
+        },
+        {
+          "name": "materialize_decl",
+          "kind": "function",
+          "signature": "(doc: 'dict') -> '_EntitySpec'",
+          "docstring": "Mirror of materializeEntityClass — applies the wire-shaped declaration\nwith the EXACT decorator semantics and application order of the fixture.\nDecorator-time refusals raise here, byte-exact.",
+          "members": []
+        },
+        {
+          "name": "sequence_bound_uuid",
+          "kind": "function",
+          "signature": "(seed: 'str') -> 'str'",
+          "docstring": "Mirror of sequenceBoundUuid — sha256 of the namespaced seed formatted\nas a uuid (v5-style bits; a private deterministic scheme).",
+          "members": []
+        },
+        {
+          "name": "serialize_meta",
+          "kind": "function",
+          "signature": "(value)",
+          "docstring": "Mirror of serializeMeta — recursive key-sorting, None-dropping, bigint\ntagging. Arrays keep order (only object keys sort).",
           "members": []
         }
       ]
@@ -555,6 +1345,157 @@
       ]
     },
     {
+      "name": "primebrick_dal.ram_index",
+      "docstring": "ram_index.py — the RAM query index, python mirror of dal-v3/src/query/ram-index.ts\n(W-FLE.5). The piece-6 query plane for secured columns.\n\nContract (Piece 6 RATIFIED, mai riaprire — the mirror changes nothing):\n - plaintext SOLO in RAM volatile del processo owner — stesso trust domain\n   delle chiavi: niente persiste da nessuna parte, zero leakage derivato\n - struttura = array di valori + Map exact-match + operazioni native\n   (scan lineare — niente trie/n-gram/indici secondari)\n - COMPLETEZZA OBBLIGATORIA: l'indice per colonna deve essere completo o\n   le query mentono — eviction parziale impossibile per costruzione\n - warm lazy al primo tocco; il chunking anti-event-loop del reference è\n   assorbito per costruzione: psycopg è sincrono e il brick dispatcia ogni\n   chiamata bloccante nel worker thread (asyncio.to_thread) — non esiste un\n   event loop da proteggere dentro il thread (adattamento ledgered)\n - il display non passa MAI dall'indice — decifra ciphertext fresco (piece 5)\n\nOperator semantics mirror SQL faithfully — `=` is byte-exact, LIKE/ILIKE carry\n`%`/`_` pattern semantics, NULLs never match value predicates (SQL tri-state).\n\nJS-impedance ledger (byte-exact by construction):\n - `typeof x === \"number\"` in the reference covers NON-INTEGER numbers only in\n   every production path: ext-json materializes integers as bigint on parse\n   (wire decode AND ciphertext deserialization alike), so integer scalars are\n   bigint-typed — EXCLUDED from the exact-match plane (ram-index.ts:183).\n   Python has no number|bigint split: int IS the bigint analog (core ext-json\n   doctrine), float is the number analog. The exact-plane membership test\n   therefore reads: str/float/bool indexable, int NEVER — reproducing the\n   reference behavior for every value that round-trips through ext-json,\n   which is every production value (frozen in golden case filter/numeric-equality:\n   equality on an int4 hot column matches nothing, ever).\n - String(x) conversions mirror JS String(): bool → \"true\"/\"false\", integral\n   float without the python trailing \".0\" (String(9.0) === \"9\" in JS).",
+      "symbols": [
+        {
+          "name": "RamQueryIndex",
+          "kind": "class",
+          "signature": "(schema, table_name, columns, ports)",
+          "docstring": "Mirror of the reference RamQueryIndex — sync by construction.",
+          "members": [
+            {
+              "name": "column_keys",
+              "kind": "method",
+              "signature": "(self)",
+              "docstring": ""
+            },
+            {
+              "name": "drop_row",
+              "kind": "method",
+              "signature": "(self, uuid)",
+              "docstring": ""
+            },
+            {
+              "name": "evaluate",
+              "kind": "method",
+              "signature": "(self, property_key, op, value)",
+              "docstring": "Evaluate one predicate against one column — SQL semantics faithfully:\nNULL never matches a value predicate (tri-state), `=` byte-exact,\nLIKE/ILIKE full pattern semantics, comparisons type-aware.\nReturns a set of uuids."
+            },
+            {
+              "name": "has_column",
+              "kind": "method",
+              "signature": "(self, property_key)",
+              "docstring": ""
+            },
+            {
+              "name": "known_uuids",
+              "kind": "method",
+              "signature": "(self, property_key)",
+              "docstring": ""
+            },
+            {
+              "name": "refresh_row",
+              "kind": "method",
+              "signature": "(self, uuid, version=None)",
+              "docstring": "Cross-instance coherence (piece 6.9) — one row's ext state refetched\nfresh and decrypted at the same edge. Ported for structural\ncompleteness; NOT wired — the python brick carries no entity-events\nconsumption plane yet (ledgered boundary)."
+            },
+            {
+              "name": "scan_fragment",
+              "kind": "method",
+              "signature": "(self, property_key, needle_lowered)",
+              "docstring": "Fragment-scan helper for the search plane — substring semantics on\nthe lowercased form (ILIKE contains), one pass per column."
+            },
+            {
+              "name": "sort_uuids",
+              "kind": "method",
+              "signature": "(self, property_key, direction, candidates=None)",
+              "docstring": "Sort ordering for secured sort keys — PG null semantics: NULLS LAST\nfor ASC, NULLS FIRST for DESC. Returns the ordered uuid list. The\nreference comparator is mirrored exactly (functools.cmp_to_key) —\npython sort is stable like the ES2019+ Array.prototype.sort, so ties\nbreak by insertion order identically."
+            },
+            {
+              "name": "update_row",
+              "kind": "method",
+              "signature": "(self, uuid, values, version=None)",
+              "docstring": "The write path feeds the plaintext it just sealed — zero extra\ndecrypt, same operation, never a stale read of this instance's own\nwrites. Cold indexes skip: the lazy warm scans fresh state anyway."
+            },
+            {
+              "name": "warm_column",
+              "kind": "method",
+              "signature": "(self, property_key)",
+              "docstring": "Lazy warm: scan the ext artifact once per column, decrypt at the\nsame edge the read path uses. Concurrent warms of the same column\nserialize on the per-column lock — the second waiter finds the\ncolumn ready and returns (the reference promise-sharing mirrored)."
+            }
+          ]
+        },
+        {
+          "name": "exact_plane_indexable",
+          "kind": "function",
+          "signature": "(value) -> 'bool'",
+          "docstring": "The ram-index.ts:183 membership test mirrored through the codec\nimpedance doctrine: JS string|number|boolean ↔ python str|float|bool —\nint is the bigint analog and NEVER enters the exact-match plane.",
+          "members": []
+        },
+        {
+          "name": "js_str",
+          "kind": "function",
+          "signature": "(value) -> 'str'",
+          "docstring": "JS String() mirror for the scalar domain the index handles.\nNone → \"null\" is unreachable in practice (nulls never enter the exact\nplane and the tri-state skips them in scans) but mirrored for totality.",
+          "members": []
+        },
+        {
+          "name": "like_pattern_to_regex",
+          "kind": "function",
+          "signature": "(pattern: 'str', case_insensitive: 'bool')",
+          "docstring": "SQL LIKE-pattern → regex: `%` any-run, `_` single-char, everything else\nliteral — backslash escapes the wildcards (the reference conversion,\nram-index.ts:56 — NOTE the escape char here is the backslash of the RAM\nplane, never the `#` of the SQL ESCAPE clause; the needle arrives\nSQL-escaped and the planes interpret it each in their own grammar,\nexactly like the reference does).",
+          "members": []
+        },
+        {
+          "name": "ram_index_drop_row",
+          "kind": "function",
+          "signature": "(schema, table_name, subject)",
+          "docstring": "Drop hook — row removal (hard delete / future oblio paths).",
+          "members": []
+        },
+        {
+          "name": "ram_index_ensure",
+          "kind": "function",
+          "signature": "(schema, table_name, columns, ports, entity_api_name=None)",
+          "docstring": "Shared idempotent ensure — the ONE construction path. Whoever touches\nfirst constructs, everyone else reuses.",
+          "members": []
+        },
+        {
+          "name": "ram_index_for",
+          "kind": "function",
+          "signature": "(schema, table_name)",
+          "docstring": "",
+          "members": []
+        },
+        {
+          "name": "ram_index_handle_entity_event",
+          "kind": "function",
+          "signature": "(schema, table_name, uuid, action, version=None)",
+          "docstring": "Per-action dispatch — mirror of the reference: delete-family actions\ndrop the row outright; everything else refreshes (refetch + re-open —\nshredded rows surface as absence and drop themselves inside refresh).\nCold/absent indexes skip: the lazy warm scans fresh state anyway, so no\ncoherence is ever lost by skipping.",
+          "members": []
+        },
+        {
+          "name": "ram_index_handle_entity_event_by_name",
+          "kind": "function",
+          "signature": "(entity_api_name, event)",
+          "docstring": "Event-envelope entry point — resolves the entity api name to the table\ncoordinates through the alias registry and delegates. Unknown/cold\nentities no-op exactly like the reference: the lazy warm scans fresh\nstate, coherence is never lost by skipping.",
+          "members": []
+        },
+        {
+          "name": "ram_index_register",
+          "kind": "function",
+          "signature": "(schema, table_name, index, entity_api_name=None)",
+          "docstring": "",
+          "members": []
+        },
+        {
+          "name": "ram_index_write_through",
+          "kind": "function",
+          "signature": "(schema, table_name, subject, plaintext_values, version=None)",
+          "docstring": "Write-through hook — called by the write paths with the plaintext\nvalues they just sealed, inside the same operation. Safe direction by\nconstruction: a phantom entry never surfaces as data because final rows\nalways come through SQL composition; a missing entry would make queries\nlie — so the update is eager.",
+          "members": []
+        },
+        {
+          "name": "registry_key",
+          "kind": "function",
+          "signature": "(schema, table_name)",
+          "docstring": "",
+          "members": []
+        }
+      ]
+    },
+    {
       "name": "primebrick_dal.reason_companions",
       "docstring": "reason_companions.py — the @ReasonOf companion auto-derivation (W-RSN.2).\n\nMirror of the reference `meta/reason-companions.ts` +\n`builtin/reason-companions-decl.ts`: for every column carrying a reason_of\nbinding on a registered entity, the derivation synthesizes TWO companion\nentity decls, programmatically — the same declaration facts a hand-authored\ndict entity would carry, so the whole downstream chain (service composition,\nroutes, meta, write-path enforcement) lights up unchanged:\n\n  `{table}_{parentField}_reasons`       — the L2 vocabulary: code + sort +\n    label_key. Rows are user-organized content, never structure.\n  `{table}_{parentField}_reason_graphs` — the L1 graph: code + sort +\n    `condition` jsonb nullable (null = the user-configurable catch-all) +\n    `value` jsonb NOT NULL (the polymorphic none/fixed/subset/all shape).\n    The ROWS ARE the graph — `sort` IS the precedence, evaluated directly\n    by the shared core engine; no graph object is ever built.\n\nWire entity names mirror the reference contract exactly:\n  `{ownerEntityName}_{field}_reasons`       (vocabulary)\n  `{ownerEntityName}_{field}_reason_graph`  (graph — SINGULAR entity name\n                                             despite the plural table)\n\nAudit-trail divergence (pilot scope, ledgered): the reference companions\ncarry @AuditTrail() — a physical trail table per companion. The python\nbrick family convention is audit_trail=False (test_item itself carries no\ntrail), so the synthesized decls follow the family: audit COLUMNS present\nand stamped, no trail table. Convergence when the platform trail plane\nlands in python.",
       "symbols": [
@@ -627,6 +1568,74 @@
           "signature": "(raw, entity_name: 'str', is_update: 'bool') -> 'dict'",
           "docstring": "Vocabulary row (L2): code + label_key + sort — the DictEntityBase\nshape. Update: code immutable (never in the writable set), version\nmandatory. Returns the {entity} envelope the router contract carries.",
           "members": []
+        }
+      ]
+    },
+    {
+      "name": "primebrick_dal.repository",
+      "docstring": "Repository — the python mirror of primebrick-dal-v3 repository.ts:504.\n\nThe single-object consumption surface over the executor functions: in the\nreference architecture the SDK's cache plane wraps THIS object\n(`DalConfig.repoDecorator`, dal.ts:147) — without a repository there is\nnothing to wrap, and the cache wrapper monkeypatching instance methods has\nno seat. The facade is deliberately thin: every method derives the write\nmeta from the entity declaration and delegates to the module-level executor\n— zero logic duplication, zero behavior of its own.\n\nMethods take the entity CLASS (mirror of the reference signatures\n`repo.findByUUID(cls, uuid, opts)`): the declaration rides the class as\n`__entity_decl__`, and class-keyed facts (the cache decorators' weak maps)\nresolve naturally.",
+      "symbols": [
+        {
+          "name": "Repository",
+          "kind": "class",
+          "signature": "(conn)",
+          "docstring": "",
+          "members": [
+            {
+              "name": "add",
+              "kind": "method",
+              "signature": "(self, cls, payload, opts=None, *, actor=None, fle_custody=None)",
+              "docstring": ""
+            },
+            {
+              "name": "delete",
+              "kind": "method",
+              "signature": "(self, cls, payload, opts=None, *, actor=None)",
+              "docstring": ""
+            },
+            {
+              "name": "find",
+              "kind": "method",
+              "signature": "(self, cls, fields=None, opts=None, *, filters=None, throw_if_not_found=True, deleted_records=None)",
+              "docstring": ""
+            },
+            {
+              "name": "find_by_id",
+              "kind": "method",
+              "signature": "(self, cls, id_value, opts=None, *, throw_if_not_found=True, deleted_records=None)",
+              "docstring": ""
+            },
+            {
+              "name": "find_by_uuid",
+              "kind": "method",
+              "signature": "(self, cls, uuid_value, opts=None, *, throw_if_not_found=True, deleted_records=None)",
+              "docstring": ""
+            },
+            {
+              "name": "hard_delete",
+              "kind": "method",
+              "signature": "(self, cls, payload, opts=None, *, actor=None)",
+              "docstring": ""
+            },
+            {
+              "name": "restore",
+              "kind": "method",
+              "signature": "(self, cls, payload, opts=None, *, actor=None)",
+              "docstring": ""
+            },
+            {
+              "name": "update",
+              "kind": "method",
+              "signature": "(self, cls, payload, opts=None, *, actor=None, fle_custody=None)",
+              "docstring": ""
+            },
+            {
+              "name": "update_many",
+              "kind": "method",
+              "signature": "(self, cls, rows, opts=None, *, actor=None, fle_custody=None)",
+              "docstring": ""
+            }
+          ]
         }
       ]
     },
@@ -785,6 +1794,54 @@
           "kind": "function",
           "signature": "(table_schema=None, table_name=None, fallback='public') -> 'str'",
           "docstring": "The pin wins, then the domain primary, then the legacy fallback.\nOutside-domain schemas throw — shared tables exempt.",
+          "members": []
+        }
+      ]
+    },
+    {
+      "name": "primebrick_dal.sequence_runtime",
+      "docstring": "sequence_runtime.py — the python mirror of the reference sequence catalog\n+ claim + write-path resolution machinery (repository.ts:1050-1092,\n:1703-1995). W-SEQNOW.1 scope: the 9-case golden oracle plus the brick\nend-user plane. NOT in scope (ledgered): revive machinery (expire/switch/\ngenerations), sequenceSetGoverned re-seed RPC, multi-schema catalog wiring.\n\nPhysical contract mirrored byte-exactly:\n\n  - `sequences` / `sequence_counters` tables resolve in the ENTITY's schema\n    (`\"<schema>\".\"sequences\"`) — coincides with the reference resolution\n    (domain.primary) for every single-schema service, the universal case\n    today; multi-schema catalog wiring is the documented deferral.\n  - the counter claim is ONE atomic INSERT..ON CONFLICT DO UPDATE inside the\n    consumer's transaction: a ROLLBACK returns the range — no holes, no\n    doubles; `counter` is NEXT-TO-EMIT.\n  - interpolation NEVER happens in SQL: the DB escrows integers, rendering\n    lives in primebrick_core.sequence (the shared generator).",
+      "symbols": [
+        {
+          "name": "SequenceNotFoundErrorDal",
+          "kind": "class",
+          "signature": "(uuid)",
+          "docstring": "Mirror of SequenceNotFoundError — strict lookup, never a silent\nfallback to a default. Carries the requested uuid.",
+          "members": []
+        },
+        {
+          "name": "make_sequence_revive_job",
+          "kind": "function",
+          "signature": "(schema, conn_resolver, actor='system')",
+          "docstring": "Mirror of dal-pg makeSequenceReviveJob — the ONE wiring a service\npasses to create_microservice(sequence_revive=...). `needed` is always\ntrue for a dal-backed service (the builtin sequences table mounts\nunconditionally — the run short-circuits on an empty due set); `run`\nresolves the connection lazily at fire time, so the option can be\nbuilt before init_dal() runs. The TRANSPORT is the lane-adapted\ninterim (asyncio loop in create_microservice — the chancellor job\nharness does not exist in the lane yet); the ALGORITHM is the\nbyte-mirror. When W-JOBS lands the transport upgrades without touching\nthe algorithm.",
+          "members": []
+        },
+        {
+          "name": "resolve_seq_columns",
+          "kind": "function",
+          "signature": "(conn, meta, rec, mode, actor)",
+          "docstring": "Mirror of resolveSeqColumns — single-row resolution, mutates `rec` in\nplace: every seq-bound column exits holding a rendered literal (or\nabsent on update). STRICT: a raw literal reaching the write path is\nrejected even when the API-layer predicate was bypassed.",
+          "members": []
+        },
+        {
+          "name": "resolve_seq_rows",
+          "kind": "function",
+          "signature": "(conn, meta, rows, actor, mode)",
+          "docstring": "Mirror of resolveSeqRows — STRICT bulk contract: a seq-bound column\nmust carry the SAME directive on every row, or be absent on every row\n(absent = field-default allocation on create). Mixed directives or\nmixed presence are rejected. ONE contiguous counter claim covers the\nwhole group, then literals map back row-by-row.",
+          "members": []
+        },
+        {
+          "name": "sequence_allocate_on",
+          "kind": "function",
+          "signature": "(conn, meta, *, sequence_uuid, period_key, partition_key, count, step, start, actor)",
+          "docstring": "Mirror of sequenceAllocateOn (repository.ts:1050-1092) — THE atomic\nclaim primitive, byte-exact SQL: emitting `count` codes with `step`\nconsumes [counter, counter + (count-1)·step] and stores\ncounter + count·step; RETURNING first/last is uniform across the INSERT\nand UPDATE branches; `start` only seeds a fresh counter row.",
+          "members": []
+        },
+        {
+          "name": "sequence_revive",
+          "kind": "function",
+          "signature": "(conn, schema, actor, now=None, only_uuid=None)",
+          "docstring": "The generational sweep — ONE transaction around both phases, exactly\nlike the reference dal.transaction wrap. `conn` is the raw psycopg\nchannel (autocommit or caller-owned — psycopg transaction() nests as a\nSAVEPOINT, the join-inline semantics). `schema` is the owning schema of\nthe catalog (the service's own — every dal-backed service hosts its\nbuiltin sequences table). `now` is the testability seam the reference\nexposes — production fires unpinned (clock_timestamp()).",
           "members": []
         }
       ]
