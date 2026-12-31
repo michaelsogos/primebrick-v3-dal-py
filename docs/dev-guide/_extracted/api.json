@@ -212,6 +212,238 @@
       ]
     },
     {
+      "name": "primebrick_dal.migrations",
+      "docstring": "Primebrick migration engine — Python port of dal-pg migrations.\nMeasured against primebrick-v3-fabric-spec golden/migrations vectors.",
+      "symbols": []
+    },
+    {
+      "name": "primebrick_dal.migrations.engine",
+      "docstring": "Migration engine — faithful Python port of dal-pg engine.ts.\n\nGuarantees (verbatim from the reference):\n- one reserved connection for BEGIN/patch/registry/COMMIT — a patch is\n  applied-and-registered atomically, or not at all;\n- pg advisory lock is session-scoped — a crash releases it, no zombies;\n- ordering is total (filename sort) — the runner stops at the first\n  blocking failure or `pending_review` gate;\n- provenance: only manifest-listed files whose sha matches are eligible.\n\nDriver doctrine (probed empirically, WP6 receipts): psycopg3 with\nautocommit=True gives the engine raw transaction control (manual\nBEGIN/COMMIT), matching node-pg simple-query semantics; server error text\nis extracted from diag.message_primary — never the decorated str(exc).",
+      "symbols": [
+        {
+          "name": "MigrationRunResult",
+          "kind": "class",
+          "signature": "(mode: str = 'apply', degraded: bool = False, applied: list = <factory>, failed: list = <factory>, pendingReview: list = <factory>, skipped: list = <factory>, securityEvents: list = <factory>, nextMode: str | None = None) -> None",
+          "docstring": "MigrationRunResult(mode: str = 'apply', degraded: bool = False, applied: list = <factory>, failed: list = <factory>, pendingReview: list = <factory>, skipped: list = <factory>, securityEvents: list = <factory>, nextMode: str | None = None)",
+          "members": []
+        },
+        {
+          "name": "PatchFile",
+          "kind": "class",
+          "signature": "(filename: str, patch_name: str, raw: str, sha256: str, sha256_raw: str, requires_review: bool, no_transaction: bool, no_audit_trail: bool) -> None",
+          "docstring": "PatchFile(filename: str, patch_name: str, raw: str, sha256: str, sha256_raw: str, requires_review: bool, no_transaction: bool, no_audit_trail: bool)",
+          "members": []
+        },
+        {
+          "name": "acquire_advisory_lock",
+          "kind": "function",
+          "signature": "(conn, schema: str, wait_ms: float, warn=<function <lambda>>) -> bool",
+          "docstring": "",
+          "members": []
+        },
+        {
+          "name": "assert_seed_audit_trail",
+          "kind": "function",
+          "signature": "(conn, f: primebrick_dal.migrations.engine.PatchFile) -> None",
+          "docstring": "",
+          "members": []
+        },
+        {
+          "name": "assert_translation_key_grammar",
+          "kind": "function",
+          "signature": "(f: primebrick_dal.migrations.engine.PatchFile) -> None",
+          "docstring": "",
+          "members": []
+        },
+        {
+          "name": "bare_server_message",
+          "kind": "function",
+          "signature": "(exc: BaseException) -> str",
+          "docstring": "Extract the bare server message per the pg-driver-error-text divergence\nchapter: psycopg splits diagnostics onto structured attributes — the\ndecorated str(exc) (LINE/caret context) is never contract shape.",
+          "members": []
+        },
+        {
+          "name": "list_patch_files",
+          "kind": "function",
+          "signature": "(directory: str) -> list[str]",
+          "docstring": "",
+          "members": []
+        },
+        {
+          "name": "normalize_patch_eol",
+          "kind": "function",
+          "signature": "(body: str) -> str",
+          "docstring": "",
+          "members": []
+        },
+        {
+          "name": "parse_patch_pragmas",
+          "kind": "function",
+          "signature": "(raw: str) -> dict",
+          "docstring": "Parse the `-- pb:*` pragma header of a patch file.",
+          "members": []
+        },
+        {
+          "name": "patch_name_from_filename",
+          "kind": "function",
+          "signature": "(filename: str) -> str",
+          "docstring": "",
+          "members": []
+        },
+        {
+          "name": "read_mode",
+          "kind": "function",
+          "signature": "(conn, schema: str)",
+          "docstring": "",
+          "members": []
+        },
+        {
+          "name": "run_migrations",
+          "kind": "function",
+          "signature": "(conn, *, schema: str, patches_dir: str, db_meta_dir: str | None = None, allowed_trust=('release',), approved_reviews=(), first_boot: bool = False, actor: str | None = None, lock_wait_ms: float = 30000) -> primebrick_dal.migrations.engine.MigrationRunResult",
+          "docstring": "The apply side of the Primebrick DB migration system — faithful port.\n`conn` is a psycopg connection in autocommit mode (raw tx control).",
+          "members": []
+        },
+        {
+          "name": "sha256_hex",
+          "kind": "function",
+          "signature": "(body: str) -> str",
+          "docstring": "",
+          "members": []
+        },
+        {
+          "name": "upsert_status",
+          "kind": "function",
+          "signature": "(conn, registry_fq: str, f: primebrick_dal.migrations.engine.PatchFile, status: str, signing_key, actor, extra: dict | None = None) -> None",
+          "docstring": "",
+          "members": []
+        }
+      ]
+    },
+    {
+      "name": "primebrick_dal.migrations.manifest",
+      "docstring": "Patch provenance: db-meta/MANIFEST.json + db-meta/keys.json — faithful\nport of dal-pg manifest.ts.\n\nMANIFEST.json:\n  { version, key_id, issued_at, patches: { \"<patch_name>\": \"<sha256>\" }, signature }\n  signature = ed25519 over the canonical JSON of everything except `signature`.\n\nThreat model (verbatim from the reference): a .sql file dropped on disk by an\nexploit is refused — it is not in the manifest; a tampered patch fails sha; a\nrewritten manifest fails the signature; forging a signature needs the private\nkey, which never lives on a runtime machine.",
+      "symbols": [
+        {
+          "name": "ManifestError",
+          "kind": "class",
+          "signature": "(code: str, message: str)",
+          "docstring": "Common base class for all non-exit exceptions.",
+          "members": []
+        },
+        {
+          "name": "TrustedKey",
+          "kind": "class",
+          "signature": "(key_id: str, algo: str, public_key: str, trust: str) -> None",
+          "docstring": "TrustedKey(key_id: str, algo: str, public_key: str, trust: str)",
+          "members": []
+        },
+        {
+          "name": "canonical_json",
+          "kind": "function",
+          "signature": "(value) -> str",
+          "docstring": "Stable JSON: object keys sorted recursively so signatures are\ndeterministic — byte-identical to the reference canonicalJson:\ncompact separators, unicode raw (never ascii-escaped).",
+          "members": []
+        },
+        {
+          "name": "generate_keypair",
+          "kind": "function",
+          "signature": "() -> dict",
+          "docstring": "Throwaway ed25519 keypair in the fixture encoding (DER SPKI / PKCS8,\nbase64) — scaffolding, never part of outcomes.",
+          "members": []
+        },
+        {
+          "name": "load_keyring",
+          "kind": "function",
+          "signature": "(keys_path: str) -> list[primebrick_dal.migrations.manifest.TrustedKey]",
+          "docstring": "",
+          "members": []
+        },
+        {
+          "name": "load_manifest",
+          "kind": "function",
+          "signature": "(manifest_path: str)",
+          "docstring": "",
+          "members": []
+        },
+        {
+          "name": "manifest_paths",
+          "kind": "function",
+          "signature": "(db_meta_dir: str) -> dict",
+          "docstring": "",
+          "members": []
+        },
+        {
+          "name": "sign_manifest",
+          "kind": "function",
+          "signature": "(manifest: dict, private_key_b64: str) -> dict",
+          "docstring": "Sign a manifest body with a DER-PKCS8-base64 private key — the fixture\nscaffolding mirror of the reference signManifest.",
+          "members": []
+        },
+        {
+          "name": "verify_manifest",
+          "kind": "function",
+          "signature": "(manifest: dict, keyring: list[primebrick_dal.migrations.manifest.TrustedKey], allowed_trust) -> primebrick_dal.migrations.manifest.TrustedKey",
+          "docstring": "Verify manifest signature against the keyring (filtered by trust).",
+          "members": []
+        }
+      ]
+    },
+    {
+      "name": "primebrick_dal.migrations.patch_registry",
+      "docstring": "Per-service-schema patch registry (v2) — faithful port of dal-pg\npatch-registry.ts. The DDL is self-bootstrapping: the engine runs it\nunconditionally before any read, so an empty database upgrades itself.",
+      "symbols": [
+        {
+          "name": "patch_registry_ddl",
+          "kind": "function",
+          "signature": "(schema: str) -> str",
+          "docstring": "",
+          "members": []
+        }
+      ]
+    },
+    {
+      "name": "primebrick_dal.migrations.sql_splitter",
+      "docstring": "Patch-file SQL segmentation — faithful port of dal-pg sql-splitter.ts.\n\nThe contract is behavioral: which statements execute inside the engine-owned\ntransaction, which run per-statement in autocommit, and how legacy embedded\nBEGIN/COMMIT lines are stripped. Byte semantics, never interpretation.",
+      "symbols": [
+        {
+          "name": "PatchSegment",
+          "kind": "class",
+          "signature": "(kind: str, sql: str) -> None",
+          "docstring": "PatchSegment(kind: str, sql: str)",
+          "members": []
+        },
+        {
+          "name": "is_tx_control_statement",
+          "kind": "function",
+          "signature": "(stmt: str) -> bool",
+          "docstring": "True when a top-level statement is bare transaction control. A\nCASE … END inside a larger statement is NOT matched — the whole\nstatement must be exactly the keyword.",
+          "members": []
+        },
+        {
+          "name": "parse_patch_segments",
+          "kind": "function",
+          "signature": "(raw: str) -> list[primebrick_dal.migrations.sql_splitter.PatchSegment]",
+          "docstring": "Split a patch file into execution segments. Default content is\ntransactional; statements inside pb:begin/end-no-transaction markers run\nper-statement in autocommit. Whole-file pb:no-transaction wraps all.",
+          "members": []
+        },
+        {
+          "name": "split_sql_statements",
+          "kind": "function",
+          "signature": "(sql: str) -> list[str]",
+          "docstring": "Top-level SQL statement splitter. Handles: single/double-quoted\nstrings, dollar-quoted bodies ($$…$$, $tag$…$tag$), line comments,\nblock comments.",
+          "members": []
+        },
+        {
+          "name": "strip_tx_control",
+          "kind": "function",
+          "signature": "(sql: str) -> str",
+          "docstring": "Remove top-level transaction-control statements. The engine owns the\ntransaction — embedded legacy BEGIN/COMMIT would break atomicity.\nsha256 is computed on the RAW file — stripping is execution-time only.",
+          "members": []
+        }
+      ]
+    },
+    {
       "name": "primebrick_dal.query_plane",
       "docstring": "query_plane.py — the SELECT half of the python dal: semantic query construction\nfor the entity-service composition layer (W1.3).\n\nThis is NOT a byte-exact SQL transcription surface — the entity-list-composition\ngolden measures OUTCOMES on live PG, never statement text. What must be exact is\nthe SEMANTICS the reference query-builder renders (query-builder.ts):\n\n  - display projections:  COALESCE(<display sql>, <base col>::text) AS \"<key>_name\"\n    — raw-value fallback for orphan/system actors; verdict projections verbatim\n    (NULL is meaningful, never coalesced).\n  - audit actor joins:    base.col::text = alias.uuid::text  (text equality — a\n    non-uuid actor simply never matches, no cast error); the service join is\n    CASE-guarded on the `system:<code>` convention.\n  - ILIKE/LIKE always render `ESCAPE '#'`; a non-text column is CAST to text\n    (PG has no ~~* for uuid/timestamptz/int8).\n  - `!=`/`<>` are null-inclusive: (x IS NULL OR x != …).\n  - IN expands positional params; BETWEEN two; IS/IS NOT only NULL/TRUE/FALSE.\n  - deleted composition: EXCLUDED → deleted_at IS NULL, ONLY → IS NOT NULL.\n  - paging: COUNT(*) OVER() window + LIMIT/OFFSET.\n\nParameters bind through psycopg `%s` — a literal `%` inside the statement text\n(the `system:%` guard) is doubled per psycopg adaptation rules.",
       "symbols": [

@@ -94,6 +94,70 @@ meta_merge.py — the python port of `withColumnConstraints` (W1.3), measured
 |----------|-----------|-------------|
 | `with_column_constraints` | `(meta, entity)` | The merge — (authored fragment, entity declaration) → merged wire meta. |
 
+## `primebrick_dal.migrations.engine`
+
+Migration engine — faithful Python port of dal-pg engine.ts.
+
+### `MigrationRunResult(mode: str = 'apply', degraded: bool = False, applied: list = <factory>, failed: list = <factory>, pendingReview: list = <factory>, skipped: list = <factory>, securityEvents: list = <factory>, nextMode: str | None = None) -> None`
+
+### `PatchFile(filename: str, patch_name: str, raw: str, sha256: str, sha256_raw: str, requires_review: bool, no_transaction: bool, no_audit_trail: bool) -> None`
+
+| Function | Signature | Description |
+|----------|-----------|-------------|
+| `acquire_advisory_lock` | `(conn, schema: str, wait_ms: float, warn=<function <lambda>>) -> bool` |  |
+| `assert_seed_audit_trail` | `(conn, f: primebrick_dal.migrations.engine.PatchFile) -> None` |  |
+| `assert_translation_key_grammar` | `(f: primebrick_dal.migrations.engine.PatchFile) -> None` |  |
+| `bare_server_message` | `(exc: BaseException) -> str` | Extract the bare server message per the pg-driver-error-text divergence |
+| `list_patch_files` | `(directory: str) -> list[str]` |  |
+| `normalize_patch_eol` | `(body: str) -> str` |  |
+| `parse_patch_pragmas` | `(raw: str) -> dict` | Parse the `-- pb:*` pragma header of a patch file. |
+| `patch_name_from_filename` | `(filename: str) -> str` |  |
+| `read_mode` | `(conn, schema: str)` |  |
+| `run_migrations` | `(conn, *, schema: str, patches_dir: str, db_meta_dir: str \| None = None, allowed_trust=('release',), approved_reviews=(), first_boot: bool = False, actor: str \| None = None, lock_wait_ms: float = 30000) -> primebrick_dal.migrations.engine.MigrationRunResult` | The apply side of the Primebrick DB migration system — faithful port. |
+| `sha256_hex` | `(body: str) -> str` |  |
+| `upsert_status` | `(conn, registry_fq: str, f: primebrick_dal.migrations.engine.PatchFile, status: str, signing_key, actor, extra: dict \| None = None) -> None` |  |
+
+## `primebrick_dal.migrations.manifest`
+
+Patch provenance: db-meta/MANIFEST.json + db-meta/keys.json — faithful
+
+### `ManifestError(code: str, message: str)`
+
+Common base class for all non-exit exceptions.
+
+### `TrustedKey(key_id: str, algo: str, public_key: str, trust: str) -> None`
+
+| Function | Signature | Description |
+|----------|-----------|-------------|
+| `canonical_json` | `(value) -> str` | Stable JSON: object keys sorted recursively so signatures are |
+| `generate_keypair` | `() -> dict` | Throwaway ed25519 keypair in the fixture encoding (DER SPKI / PKCS8, |
+| `load_keyring` | `(keys_path: str) -> list[primebrick_dal.migrations.manifest.TrustedKey]` |  |
+| `load_manifest` | `(manifest_path: str)` |  |
+| `manifest_paths` | `(db_meta_dir: str) -> dict` |  |
+| `sign_manifest` | `(manifest: dict, private_key_b64: str) -> dict` | Sign a manifest body with a DER-PKCS8-base64 private key — the fixture |
+| `verify_manifest` | `(manifest: dict, keyring: list[primebrick_dal.migrations.manifest.TrustedKey], allowed_trust) -> primebrick_dal.migrations.manifest.TrustedKey` | Verify manifest signature against the keyring (filtered by trust). |
+
+## `primebrick_dal.migrations.patch_registry`
+
+Per-service-schema patch registry (v2) — faithful port of dal-pg
+
+| Function | Signature | Description |
+|----------|-----------|-------------|
+| `patch_registry_ddl` | `(schema: str) -> str` |  |
+
+## `primebrick_dal.migrations.sql_splitter`
+
+Patch-file SQL segmentation — faithful port of dal-pg sql-splitter.ts.
+
+### `PatchSegment(kind: str, sql: str) -> None`
+
+| Function | Signature | Description |
+|----------|-----------|-------------|
+| `is_tx_control_statement` | `(stmt: str) -> bool` | True when a top-level statement is bare transaction control. A |
+| `parse_patch_segments` | `(raw: str) -> list[primebrick_dal.migrations.sql_splitter.PatchSegment]` | Split a patch file into execution segments. Default content is |
+| `split_sql_statements` | `(sql: str) -> list[str]` | Top-level SQL statement splitter. Handles: single/double-quoted |
+| `strip_tx_control` | `(sql: str) -> str` | Remove top-level transaction-control statements. The engine owns the |
+
 ## `primebrick_dal.query_plane`
 
 query_plane.py — the SELECT half of the python dal: semantic query construction
