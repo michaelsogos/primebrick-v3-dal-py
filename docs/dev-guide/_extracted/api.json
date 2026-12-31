@@ -1,0 +1,964 @@
+{
+  "extractor": "tools/extract_api_docs.py — stdlib inspect runtime introspection",
+  "package": "primebrick-dal",
+  "version": "0.1.0",
+  "modules": [
+    {
+      "name": "primebrick_dal",
+      "docstring": "primebrick-dal — the python port of the Primebrick DAL (dal-pg mirror).\n\nPublic surface: entity declarations (entity.py) and the pure SQL generators\n(sqlgen.py) measured byte-exact against the fabric-spec sql-generation\ngolden vectors.",
+      "symbols": []
+    },
+    {
+      "name": "primebrick_dal.display_template",
+      "docstring": "Display-template → SQL renderer for join display projections — byte-faithful\nport of dal-v3 src/query/display-template.ts (W-REFJOIN).\n\n`\"${key}\"` tokens resolve against the joined entity's column metadata and are\nprojected off the join alias; everything else is literal text. The expression\nis NULL when EVERY referenced column is NULL, so the outer\n`COALESCE(expr, <raw col>::text)` fallback (orphan join row, non-uuid actor\nlike `system`) keeps identical semantics to the plain `display_name` column\ncase. A single-token template renders the bare column ref — `COALESCE` needs\nno CASE wrapper.\n\nTemplate keys are validated against the entity's persistence meta at RENDER\ntime (service construction / request-time join composition) — an unknown\n`${key}` is a `ValidationError`, never a runtime `42703`.",
+      "symbols": [
+        {
+          "name": "display_template_keys",
+          "kind": "function",
+          "signature": "(template: str)",
+          "docstring": "Token keys of a display template — construction-time analysis driver:\nwhich columns the template references, so the read path can tell\nSQL-renderable templates from secured ones (ciphertext can never\nSQL-render — the app-side composition path owns those).",
+          "members": []
+        },
+        {
+          "name": "materialize_display_template",
+          "kind": "function",
+          "signature": "(template: str, row: dict)",
+          "docstring": "`${key}` tokens interpolate against the raw hydrated row — the python\ntwin of `materializeDisplayTemplate`. `None` when EVERY token resolves to\na null/None prop (same NULL-verdict the SQL renderer emits).\n\nThis is the piece-5 display semantic for secured columns: the template can\nnever SQL-render ciphertext, so the read path projects/fetches the values,\ndecrypts them at the ONE edge, and composes the display name in memory —\none read semantic for every tier.",
+          "members": []
+        },
+        {
+          "name": "render_display_template",
+          "kind": "function",
+          "signature": "(template: str, entity, alias: str) -> str",
+          "docstring": "SQL twin — `entity` is the python EntityDecl of the JOINED entity: the\ntoken keys resolve against its columns exactly like the reference resolves\nagainst getEntityPersistenceMeta(entity).",
+          "members": []
+        }
+      ]
+    },
+    {
+      "name": "primebrick_dal.entity",
+      "docstring": "entity.py — entity declaration model (python port of the dal-pg semantics).\n\nThe declaration is DATA, not ceremony: an ordered column inventory with\nper-column metadata drives every SQL generator. The canonical column order\n(audit group → deletable group → key → domain in declaration order) is a\nconstruction rule — it is how the reference implementation assembles\nEntityBase + Auditable + Deletable, frozen in the golden transcripts.\n\nReference declaration mirrored: primebrick-us-v3 boilerplate TestItemEntity —\nthe conformance entity of the sql-generation surface.\n\nW1.3 growth — the declaration vocabulary now carries the RESOLVED physical\nfacts the TS decorator chain derives (python has no reflect-metadata):\naudit-type discrimination, length, default_sql, identity generation. The\nfacts are what the reference inference chain (entity-decorators.ts\n`inferPgTypeFromEntityColumn` + semantic defaultSql pins) produces — the\npython declaration states them explicitly, never re-derives them.",
+      "symbols": [
+        {
+          "name": "Column",
+          "kind": "class",
+          "signature": "(name: 'str', pg_type: 'str' = 'text', key: 'bool' = False, unique: 'bool' = False, nullable: 'bool' = True, audit: 'object' = False, deletable: 'object' = False, length: 'Optional[int]' = None, default_sql: 'Optional[str]' = None, identity: 'bool' = False, ref_entity: 'Optional[str]' = None, sequence: 'object' = None, iana_of: 'Optional[str]' = None, write_once: 'bool' = False, js_type: 'Optional[str]' = None, field_secured: 'bool' = False, secured_hot: 'bool' = False, personal_data: 'bool' = False, clone: 'object' = False, reason_of: 'Optional[str]' = None, unique_group: 'object' = None, write_mode: 'Optional[str]' = None) -> None",
+          "docstring": "Column(name: 'str', pg_type: 'str' = 'text', key: 'bool' = False, unique: 'bool' = False, nullable: 'bool' = True, audit: 'object' = False, deletable: 'object' = False, length: 'Optional[int]' = None, default_sql: 'Optional[str]' = None, identity: 'bool' = False, ref_entity: 'Optional[str]' = None, sequence: 'object' = None, iana_of: 'Optional[str]' = None, write_once: 'bool' = False, js_type: 'Optional[str]' = None, field_secured: 'bool' = False, secured_hot: 'bool' = False, personal_data: 'bool' = False, clone: 'object' = False, reason_of: 'Optional[str]' = None, unique_group: 'object' = None, write_mode: 'Optional[str]' = None)",
+          "members": [
+            {
+              "name": "audit_type",
+              "kind": "property",
+              "signature": "",
+              "docstring": ""
+            },
+            {
+              "name": "deletable_type",
+              "kind": "property",
+              "signature": "",
+              "docstring": ""
+            },
+            {
+              "name": "effective_default_sql",
+              "kind": "property",
+              "signature": "",
+              "docstring": "Semantic defaultSql pins the TS decorators inject (entity-decorators.ts\nsemantic-default block): explicit default_sql wins; otherwise created/updated\n_at → clock_timestamp(), created/updated _by → 'system', version → 1."
+            },
+            {
+              "name": "inferred_pg_type",
+              "kind": "property",
+              "signature": "",
+              "docstring": "The resolved storage type exactly as the TS inference chain renders\nit — `varchar(120)` when a length is pinned, the base type otherwise."
+            },
+            {
+              "name": "is_audit_actor",
+              "kind": "property",
+              "signature": "",
+              "docstring": "Audit ACTOR columns (`*_by`) — the governed audit.actors vocabulary\nand the lazy-ref contract apply to these alone."
+            },
+            {
+              "name": "is_audited",
+              "kind": "property",
+              "signature": "",
+              "docstring": "The `audited` section fact — audit/deletable stamps all carry it."
+            }
+          ]
+        },
+        {
+          "name": "EntityDecl",
+          "kind": "class",
+          "signature": "(entity_class: 'str', table: 'str', schema: 'str', columns: 'tuple', domain_columns: 'tuple', audit_trail: 'bool' = False, calculated: 'object' = None, reason_vocabulary_of: 'object' = None, unique_indexes: 'object' = None) -> None",
+          "docstring": "The generator-facing entity declaration. `columns` is the canonical\nordered inventory; `domain_columns` the declaration-order writable fields\n(name, note, enabled for the conformance entity).",
+          "members": [
+            {
+              "name": "column",
+              "kind": "method",
+              "signature": "(self, name: 'str') -> 'Optional[Column]'",
+              "docstring": ""
+            },
+            {
+              "name": "dotted",
+              "kind": "property",
+              "signature": "",
+              "docstring": ""
+            },
+            {
+              "name": "key_column",
+              "kind": "property",
+              "signature": "",
+              "docstring": ""
+            },
+            {
+              "name": "qualified",
+              "kind": "property",
+              "signature": "",
+              "docstring": ""
+            },
+            {
+              "name": "unique_columns",
+              "kind": "property",
+              "signature": "",
+              "docstring": ""
+            }
+          ]
+        },
+        {
+          "name": "entity_by_name",
+          "kind": "function",
+          "signature": "(name: 'str') -> 'EntityDecl'",
+          "docstring": "The registry the testee resolves — mirrors sql-fixture.ts:140.",
+          "members": []
+        }
+      ]
+    },
+    {
+      "name": "primebrick_dal.entity_registry",
+      "docstring": "Entity-service registry — the name→service map behind domain ref display\njoins. Byte-faithful port of dal-v3 src/entity/entity-registry.ts (W-REFJOIN).\n\n`ref_entity` (the @Ref fact) stores the served entity NAME (the same string\nthe wire carries as `ref.entity`), so a ref join needs that name resolved\nback to the target's service facts: its EntityDecl (schema/table/uid) and its\nmaterialized display template — the SAME `resolve_display_template` rule the\nserved meta applies.\n\nRegistration happens inside `make_entity_service` — every entity service\nbuilt through the factory self-registers under the derived api name. The\nbrick's route composition warms every declared entity's display template at\nboot (the register_ref_display sink) so the map is complete before the first\nrequest; a name that never resolves (cross-domain ref, headless entity,\ndivergent naming) simply isn't here and the ref degrades to its raw uuid —\nnever a wrong join, never a boot failure.\n\nThe api-name convention is `PascalName` class minus the trailing `Entity`\nsuffix, camel→snake (`RdjoinCustomerEntity` → `rdjoin_customer`). Authored\napi names follow it by convention; a divergent name degrades to the uuid\nfallback by design.",
+      "symbols": [
+        {
+          "name": "entity_api_name",
+          "kind": "function",
+          "signature": "(entity_class_name: str) -> str",
+          "docstring": "`RdjoinCustomerEntity` → `rdjoin_customer`, exactly the reference\nderivation: strip the trailing `Entity` suffix, then camel→snake on the\nlower-or-digit → Upper boundary.",
+          "members": []
+        },
+        {
+          "name": "lookup_entity_service",
+          "kind": "function",
+          "signature": "(api_name: str)",
+          "docstring": "The registered facts for one api name, or None when the name never\nresolved — the caller degrades to the raw uuid by design.",
+          "members": []
+        },
+        {
+          "name": "register_entity_service",
+          "kind": "function",
+          "signature": "(entity, display=None, key=None)",
+          "docstring": "Register one service's facts under its api name. `entity` is the\nEntityDecl; `key` is the served wire name when the composition carries it\nexplicitly (the brick truth — python serves entities under declared names),\nthe derived-from-class convention otherwise (the reference derivation,\nbyte-exact). The merge rule is the reference one verbatim: a non-null\ndisplay always lands; a null display NEVER downgrades a template a\nprevious registration already carried (the route-decl registration owns\nthe authored meta's template — a later bare service construction must\nnever wash it away).",
+          "members": []
+        }
+      ]
+    },
+    {
+      "name": "primebrick_dal.errors",
+      "docstring": "errors.py — the typed error vocabulary of the read/composition plane.\n\nMirror of the reference `errors/errors.ts` classes the list surface throws:\nthe class NAME (`js_name`) and the stable `code` are wire contract — the\ntestee serializes `<js_name>: <message>` and the golden compares bytes.",
+      "symbols": [
+        {
+          "name": "Error",
+          "kind": "class",
+          "signature": "",
+          "docstring": "The plain JS `Error` — construction-time contract violations the\nreference throws untyped (`throw new Error(...)`): the merge machinery's\nvalidation spine is exactly this. The class name IS the wire name.",
+          "members": []
+        },
+        {
+          "name": "NotFoundError",
+          "kind": "class",
+          "signature": "",
+          "docstring": "Common base class for all non-exit exceptions.",
+          "members": []
+        },
+        {
+          "name": "PageOutOfRangeError",
+          "kind": "class",
+          "signature": "(message: 'str', detail: 'object' = None)",
+          "docstring": "Requested page beyond the last — probed against the real total.\nCode PAGE_OUT_OF_RANGE. Carries {page, last_page, total} detail.",
+          "members": []
+        },
+        {
+          "name": "PageSizeExceededError",
+          "kind": "class",
+          "signature": "",
+          "docstring": "page_size beyond the hard ceiling — extends ValidationError but\nnarrows the wire code to ERR13.",
+          "members": []
+        },
+        {
+          "name": "ValidationError",
+          "kind": "class",
+          "signature": "",
+          "docstring": "Wire-envelope guard failure — 400. Code VALIDATION.",
+          "members": []
+        }
+      ]
+    },
+    {
+      "name": "primebrick_dal.meta_merge",
+      "docstring": "meta_merge.py — the python port of `withColumnConstraints` (W1.3), measured\nbyte-exact by the entity-meta-merge surface.\n\nThe wire meta is a MERGE — authored UX fragment + entity-class facts. The\nreference implementation (primebrick-dal-v3 src/meta/column-constraints.ts,\n1419 lines) carries validation machinery for the whole declaration surface;\nthe measured surface exercises the canonical audit+deletable family. This\nport is byte-faithful on every path the golden measures and structurally\nfaithful on the validation spine that guards them (unknown keys, derived-prop\nrestatement, system-column rules, uid contract, identity pin, write contract).\n\nBYTE-CRITICAL python/JS divergence: in JS `{sticky: undefined}` is a PRESENT\nkey — the wire projection (describeValue) renders it null, while an absent\nkey never appears. Python mirrors this exactly: derivation-constructed keys\nare ALWAYS present with None when the reference carries undefined; never\npresent when the reference spreads conditionally. Object key insertion order\nis contract (the harness deep-equal is order-sensitive): every construction\nbelow follows the reference spread order literally — overwriting an existing\nkey preserves its position, exactly like the JS object spread.",
+      "symbols": [
+        {
+          "name": "with_column_constraints",
+          "kind": "function",
+          "signature": "(meta, entity)",
+          "docstring": "The merge — (authored fragment, entity declaration) → merged wire meta.\n\n`meta` is the authored fragment dict; `entity` the EntityDecl mirror of\nthe class. Returns a NEW dict — the reference spreads `{...meta, columns}`\nat the end. Throws plain Exception with the byte-exact reference messages\n(the golden error class IS `Error`).",
+          "members": []
+        }
+      ]
+    },
+    {
+      "name": "primebrick_dal.migrations",
+      "docstring": "Primebrick migration engine — Python port of dal-pg migrations.\nMeasured against primebrick-v3-fabric-spec golden/migrations vectors.",
+      "symbols": []
+    },
+    {
+      "name": "primebrick_dal.migrations.engine",
+      "docstring": "Migration engine — faithful Python port of dal-pg engine.ts.\n\nGuarantees (verbatim from the reference):\n- one reserved connection for BEGIN/patch/registry/COMMIT — a patch is\n  applied-and-registered atomically, or not at all;\n- pg advisory lock is session-scoped — a crash releases it, no zombies;\n- ordering is total (filename sort) — the runner stops at the first\n  blocking failure or `pending_review` gate;\n- provenance: only manifest-listed files whose sha matches are eligible.\n\nDriver doctrine (probed empirically, WP6 receipts): psycopg3 with\nautocommit=True gives the engine raw transaction control (manual\nBEGIN/COMMIT), matching node-pg simple-query semantics; server error text\nis extracted from diag.message_primary — never the decorated str(exc).",
+      "symbols": [
+        {
+          "name": "MigrationRunResult",
+          "kind": "class",
+          "signature": "(mode: str = 'apply', degraded: bool = False, applied: list = <factory>, failed: list = <factory>, pendingReview: list = <factory>, skipped: list = <factory>, securityEvents: list = <factory>, nextMode: str | None = None) -> None",
+          "docstring": "MigrationRunResult(mode: str = 'apply', degraded: bool = False, applied: list = <factory>, failed: list = <factory>, pendingReview: list = <factory>, skipped: list = <factory>, securityEvents: list = <factory>, nextMode: str | None = None)",
+          "members": []
+        },
+        {
+          "name": "PatchFile",
+          "kind": "class",
+          "signature": "(filename: str, patch_name: str, raw: str, sha256: str, sha256_raw: str, requires_review: bool, no_transaction: bool, no_audit_trail: bool) -> None",
+          "docstring": "PatchFile(filename: str, patch_name: str, raw: str, sha256: str, sha256_raw: str, requires_review: bool, no_transaction: bool, no_audit_trail: bool)",
+          "members": []
+        },
+        {
+          "name": "acquire_advisory_lock",
+          "kind": "function",
+          "signature": "(conn, schema: str, wait_ms: float, warn=<function <lambda>>) -> bool",
+          "docstring": "",
+          "members": []
+        },
+        {
+          "name": "assert_seed_audit_trail",
+          "kind": "function",
+          "signature": "(conn, f: primebrick_dal.migrations.engine.PatchFile) -> None",
+          "docstring": "",
+          "members": []
+        },
+        {
+          "name": "assert_translation_key_grammar",
+          "kind": "function",
+          "signature": "(f: primebrick_dal.migrations.engine.PatchFile) -> None",
+          "docstring": "",
+          "members": []
+        },
+        {
+          "name": "bare_server_message",
+          "kind": "function",
+          "signature": "(exc: BaseException) -> str",
+          "docstring": "Extract the bare server message per the pg-driver-error-text divergence\nchapter: psycopg splits diagnostics onto structured attributes — the\ndecorated str(exc) (LINE/caret context) is never contract shape.",
+          "members": []
+        },
+        {
+          "name": "list_patch_files",
+          "kind": "function",
+          "signature": "(directory: str) -> list[str]",
+          "docstring": "",
+          "members": []
+        },
+        {
+          "name": "normalize_patch_eol",
+          "kind": "function",
+          "signature": "(body: str) -> str",
+          "docstring": "",
+          "members": []
+        },
+        {
+          "name": "parse_patch_pragmas",
+          "kind": "function",
+          "signature": "(raw: str) -> dict",
+          "docstring": "Parse the `-- pb:*` pragma header of a patch file.",
+          "members": []
+        },
+        {
+          "name": "patch_name_from_filename",
+          "kind": "function",
+          "signature": "(filename: str) -> str",
+          "docstring": "",
+          "members": []
+        },
+        {
+          "name": "read_mode",
+          "kind": "function",
+          "signature": "(conn, schema: str)",
+          "docstring": "",
+          "members": []
+        },
+        {
+          "name": "run_migrations",
+          "kind": "function",
+          "signature": "(conn, *, schema: str, patches_dir: str, db_meta_dir: str | None = None, allowed_trust=('release',), approved_reviews=(), first_boot: bool = False, actor: str | None = None, lock_wait_ms: float = 30000) -> primebrick_dal.migrations.engine.MigrationRunResult",
+          "docstring": "The apply side of the Primebrick DB migration system — faithful port.\n`conn` is a psycopg connection in autocommit mode (raw tx control).",
+          "members": []
+        },
+        {
+          "name": "sha256_hex",
+          "kind": "function",
+          "signature": "(body: str) -> str",
+          "docstring": "",
+          "members": []
+        },
+        {
+          "name": "upsert_status",
+          "kind": "function",
+          "signature": "(conn, registry_fq: str, f: primebrick_dal.migrations.engine.PatchFile, status: str, signing_key, actor, extra: dict | None = None) -> None",
+          "docstring": "",
+          "members": []
+        }
+      ]
+    },
+    {
+      "name": "primebrick_dal.migrations.manifest",
+      "docstring": "Patch provenance: db-meta/MANIFEST.json + db-meta/keys.json — faithful\nport of dal-pg manifest.ts.\n\nMANIFEST.json:\n  { version, key_id, issued_at, patches: { \"<patch_name>\": \"<sha256>\" }, signature }\n  signature = ed25519 over the canonical JSON of everything except `signature`.\n\nThreat model (verbatim from the reference): a .sql file dropped on disk by an\nexploit is refused — it is not in the manifest; a tampered patch fails sha; a\nrewritten manifest fails the signature; forging a signature needs the private\nkey, which never lives on a runtime machine.",
+      "symbols": [
+        {
+          "name": "ManifestError",
+          "kind": "class",
+          "signature": "(code: str, message: str)",
+          "docstring": "Common base class for all non-exit exceptions.",
+          "members": []
+        },
+        {
+          "name": "TrustedKey",
+          "kind": "class",
+          "signature": "(key_id: str, algo: str, public_key: str, trust: str) -> None",
+          "docstring": "TrustedKey(key_id: str, algo: str, public_key: str, trust: str)",
+          "members": []
+        },
+        {
+          "name": "canonical_json",
+          "kind": "function",
+          "signature": "(value) -> str",
+          "docstring": "Stable JSON: object keys sorted recursively so signatures are\ndeterministic — byte-identical to the reference canonicalJson:\ncompact separators, unicode raw (never ascii-escaped).",
+          "members": []
+        },
+        {
+          "name": "generate_keypair",
+          "kind": "function",
+          "signature": "() -> dict",
+          "docstring": "Throwaway ed25519 keypair in the fixture encoding (DER SPKI / PKCS8,\nbase64) — scaffolding, never part of outcomes.",
+          "members": []
+        },
+        {
+          "name": "load_keyring",
+          "kind": "function",
+          "signature": "(keys_path: str) -> list[primebrick_dal.migrations.manifest.TrustedKey]",
+          "docstring": "",
+          "members": []
+        },
+        {
+          "name": "load_manifest",
+          "kind": "function",
+          "signature": "(manifest_path: str)",
+          "docstring": "",
+          "members": []
+        },
+        {
+          "name": "manifest_paths",
+          "kind": "function",
+          "signature": "(db_meta_dir: str) -> dict",
+          "docstring": "",
+          "members": []
+        },
+        {
+          "name": "sign_manifest",
+          "kind": "function",
+          "signature": "(manifest: dict, private_key_b64: str) -> dict",
+          "docstring": "Sign a manifest body with a DER-PKCS8-base64 private key — the fixture\nscaffolding mirror of the reference signManifest.",
+          "members": []
+        },
+        {
+          "name": "verify_manifest",
+          "kind": "function",
+          "signature": "(manifest: dict, keyring: list[primebrick_dal.migrations.manifest.TrustedKey], allowed_trust) -> primebrick_dal.migrations.manifest.TrustedKey",
+          "docstring": "Verify manifest signature against the keyring (filtered by trust).",
+          "members": []
+        }
+      ]
+    },
+    {
+      "name": "primebrick_dal.migrations.patch_registry",
+      "docstring": "Per-service-schema patch registry (v2) — faithful port of dal-pg\npatch-registry.ts. The DDL is self-bootstrapping: the engine runs it\nunconditionally before any read, so an empty database upgrades itself.",
+      "symbols": [
+        {
+          "name": "patch_registry_ddl",
+          "kind": "function",
+          "signature": "(schema: str) -> str",
+          "docstring": "",
+          "members": []
+        }
+      ]
+    },
+    {
+      "name": "primebrick_dal.migrations.sql_splitter",
+      "docstring": "Patch-file SQL segmentation — faithful port of dal-pg sql-splitter.ts.\n\nThe contract is behavioral: which statements execute inside the engine-owned\ntransaction, which run per-statement in autocommit, and how legacy embedded\nBEGIN/COMMIT lines are stripped. Byte semantics, never interpretation.",
+      "symbols": [
+        {
+          "name": "PatchSegment",
+          "kind": "class",
+          "signature": "(kind: str, sql: str) -> None",
+          "docstring": "PatchSegment(kind: str, sql: str)",
+          "members": []
+        },
+        {
+          "name": "is_tx_control_statement",
+          "kind": "function",
+          "signature": "(stmt: str) -> bool",
+          "docstring": "True when a top-level statement is bare transaction control. A\nCASE … END inside a larger statement is NOT matched — the whole\nstatement must be exactly the keyword.",
+          "members": []
+        },
+        {
+          "name": "parse_patch_segments",
+          "kind": "function",
+          "signature": "(raw: str) -> list[primebrick_dal.migrations.sql_splitter.PatchSegment]",
+          "docstring": "Split a patch file into execution segments. Default content is\ntransactional; statements inside pb:begin/end-no-transaction markers run\nper-statement in autocommit. Whole-file pb:no-transaction wraps all.",
+          "members": []
+        },
+        {
+          "name": "split_sql_statements",
+          "kind": "function",
+          "signature": "(sql: str) -> list[str]",
+          "docstring": "Top-level SQL statement splitter. Handles: single/double-quoted\nstrings, dollar-quoted bodies ($$…$$, $tag$…$tag$), line comments,\nblock comments.",
+          "members": []
+        },
+        {
+          "name": "strip_tx_control",
+          "kind": "function",
+          "signature": "(sql: str) -> str",
+          "docstring": "Remove top-level transaction-control statements. The engine owns the\ntransaction — embedded legacy BEGIN/COMMIT would break atomicity.\nsha256 is computed on the RAW file — stripping is execution-time only.",
+          "members": []
+        }
+      ]
+    },
+    {
+      "name": "primebrick_dal.query_plane",
+      "docstring": "query_plane.py — the SELECT half of the python dal: semantic query construction\nfor the entity-service composition layer (W1.3).\n\nThis is NOT a byte-exact SQL transcription surface — the entity-list-composition\ngolden measures OUTCOMES on live PG, never statement text. What must be exact is\nthe SEMANTICS the reference query-builder renders (query-builder.ts):\n\n  - display projections:  COALESCE(<display sql>, <base col>::text) AS \"<key>_name\"\n    — raw-value fallback for orphan/system actors; verdict projections verbatim\n    (NULL is meaningful, never coalesced).\n  - audit actor joins:    base.col::text = alias.uuid::text  (text equality — a\n    non-uuid actor simply never matches, no cast error); the service join is\n    CASE-guarded on the `system:<code>` convention.\n  - ILIKE/LIKE always render `ESCAPE '#'`; a non-text column is CAST to text\n    (PG has no ~~* for uuid/timestamptz/int8).\n  - `!=`/`<>` are null-inclusive: (x IS NULL OR x != …).\n  - IN expands positional params; BETWEEN two; IS/IS NOT only NULL/TRUE/FALSE.\n  - deleted composition: EXCLUDED → deleted_at IS NULL, ONLY → IS NOT NULL.\n  - paging: COUNT(*) OVER() window + LIMIT/OFFSET.\n\nParameters bind through psycopg `%s` — a literal `%` inside the statement text\n(the `system:%` guard) is doubled per psycopg adaptation rules.",
+      "symbols": [
+        {
+          "name": "FleSecuredQueryError",
+          "kind": "class",
+          "signature": "(where: 'str', sql_name: 'str')",
+          "docstring": "Query-oracle enforcement (mirror of query-builder.ts piece 5/8): a\nfilter/sort reaching the SQL plane on a secured column can never work\n(random-iv ciphertext) and MUST fail fast typed — never the raw\nmissing-column SQL error, never a silent wrong answer.",
+          "members": []
+        },
+        {
+          "name": "ParamWriter",
+          "kind": "class",
+          "signature": "()",
+          "docstring": "",
+          "members": [
+            {
+              "name": "add",
+              "kind": "method",
+              "signature": "(self, value) -> 'str'",
+              "docstring": ""
+            }
+          ]
+        },
+        {
+          "name": "assert_not_secured_ref",
+          "kind": "function",
+          "signature": "(entity, key: 'str', where: 'str') -> 'None'",
+          "docstring": "The one enforcement funnel — every structured filter/sort reference\npasses through here before reaching SQL.",
+          "members": []
+        },
+        {
+          "name": "build_select",
+          "kind": "function",
+          "signature": "(*, base_ref: 'str', projections: 'list', joins: 'list', filters, deleted_mode, has_deleted_at: 'bool', sorting: 'list', limit, offset, include_total_records_window: 'bool', entity, pg_type_of)",
+          "docstring": "Compose the SELECT statement. `projections` is a list of SQL fragments\nalready rendered (the service owns projection semantics); `joins` a list of\n(join_table_ref, alias, on_sql) triples; `sorting` a list of (sql, dir).",
+          "members": []
+        },
+        {
+          "name": "fv",
+          "kind": "function",
+          "signature": "(key, op, value, connector='AND')",
+          "docstring": "",
+          "members": []
+        },
+        {
+          "name": "group",
+          "kind": "function",
+          "signature": "(exprs, connector='AND')",
+          "docstring": "",
+          "members": []
+        },
+        {
+          "name": "is_textlike_pg_type",
+          "kind": "function",
+          "signature": "(pg_type) -> 'bool'",
+          "docstring": "",
+          "members": []
+        },
+        {
+          "name": "like_needs_text_cast",
+          "kind": "function",
+          "signature": "(key: 'str', pg_type) -> 'bool'",
+          "docstring": "query-builder likeNeedsTextCast — uuid always; unknown types never;\nanything outside the regex-safe family casts.",
+          "members": []
+        },
+        {
+          "name": "normalize_pg_type",
+          "kind": "function",
+          "signature": "(pg_type: 'str') -> 'str'",
+          "docstring": "`varchar(200)` → `varchar` — the parenthesized-length strip both\nreference vocabularies apply before membership tests.",
+          "members": []
+        },
+        {
+          "name": "quote_ident",
+          "kind": "function",
+          "signature": "(part: 'str') -> 'str'",
+          "docstring": "",
+          "members": []
+        },
+        {
+          "name": "raw",
+          "kind": "function",
+          "signature": "(left, op, right)",
+          "docstring": "",
+          "members": []
+        },
+        {
+          "name": "render_filter",
+          "kind": "function",
+          "signature": "(expr, entity, pg_type_of, w: 'ParamWriter', base_ref: 'str') -> 'str'",
+          "docstring": "Render one filter expression node to SQL. `pg_type_of(key)` resolves the\ncolumn's base pg type for the ILIKE cast decision.",
+          "members": []
+        },
+        {
+          "name": "render_where",
+          "kind": "function",
+          "signature": "(filters, deleted_mode, has_deleted_at, w: 'ParamWriter', entity, pg_type_of, base_ref: 'str')",
+          "docstring": "deleted composition first, then the filter chain — mirrors renderWhere:\ntop-level filters join by their own operand (AND in practice).",
+          "members": []
+        },
+        {
+          "name": "secured_keys_of",
+          "kind": "function",
+          "signature": "(entity) -> 'set'",
+          "docstring": "The secured column property keys of an entity decl — empty for entities\nwithout FLE (zero-cost absence) and for a None entity (raw-expression\nconsumers that never project base columns).",
+          "members": []
+        }
+      ]
+    },
+    {
+      "name": "primebrick_dal.reason_companions",
+      "docstring": "reason_companions.py — the @ReasonOf companion auto-derivation (W-RSN.2).\n\nMirror of the reference `meta/reason-companions.ts` +\n`builtin/reason-companions-decl.ts`: for every column carrying a reason_of\nbinding on a registered entity, the derivation synthesizes TWO companion\nentity decls, programmatically — the same declaration facts a hand-authored\ndict entity would carry, so the whole downstream chain (service composition,\nroutes, meta, write-path enforcement) lights up unchanged:\n\n  `{table}_{parentField}_reasons`       — the L2 vocabulary: code + sort +\n    label_key. Rows are user-organized content, never structure.\n  `{table}_{parentField}_reason_graphs` — the L1 graph: code + sort +\n    `condition` jsonb nullable (null = the user-configurable catch-all) +\n    `value` jsonb NOT NULL (the polymorphic none/fixed/subset/all shape).\n    The ROWS ARE the graph — `sort` IS the precedence, evaluated directly\n    by the shared core engine; no graph object is ever built.\n\nWire entity names mirror the reference contract exactly:\n  `{ownerEntityName}_{field}_reasons`       (vocabulary)\n  `{ownerEntityName}_{field}_reason_graph`  (graph — SINGULAR entity name\n                                             despite the plural table)\n\nAudit-trail divergence (pilot scope, ledgered): the reference companions\ncarry @AuditTrail() — a physical trail table per companion. The python\nbrick family convention is audit_trail=False (test_item itself carries no\ntrail), so the synthesized decls follow the family: audit COLUMNS present\nand stamped, no trail table. Convergence when the platform trail plane\nlands in python.",
+      "symbols": [
+        {
+          "name": "ReasonCompanionBinding",
+          "kind": "class",
+          "signature": "(*, owner_table: 'str', owner_schema: 'str', owner_entity_name: 'str', parent_field: 'str', vocab_decl: 'EntityDecl', graph_decl: 'EntityDecl', vocab_entity_name: 'str', graph_entity_name: 'str')",
+          "docstring": "One @ReasonOf binding's full companion facts — recorded at synthesis so\nthe brick mounting glue composes routes/meta/services from ONE object.",
+          "members": []
+        },
+        {
+          "name": "companion_columns",
+          "kind": "function",
+          "signature": "(ns: 'str', entity_name: 'str', kind: 'str') -> 'list'",
+          "docstring": "",
+          "members": []
+        },
+        {
+          "name": "companion_meta",
+          "kind": "function",
+          "signature": "(ns: 'str', entity_name: 'str', decl: 'EntityDecl', kind: 'str') -> 'dict'",
+          "docstring": "The served meta fragment — mirror of the reference companionMeta:\ndisplay_field label_key (vocab) / code (graph), sort-asc default, the\nsheet create surface, composed through with_column_constraints exactly\nlike every other entity (the merge injects the class facts).",
+          "members": []
+        },
+        {
+          "name": "derive_reason_companion_decls",
+          "kind": "function",
+          "signature": "(owner: 'EntityDecl') -> 'list'",
+          "docstring": "Synthesize the companion pair for ONE owning entity decl, or derive\nnothing. Declaration-equivalent: the same inventory a hand-authored dict\nentity would carry, in the canonical construction order.",
+          "members": []
+        },
+        {
+          "name": "derive_reason_companions",
+          "kind": "function",
+          "signature": "(registry) -> 'list'",
+          "docstring": "Registry-level hook: scan every registered entity decl and collect the\nsynthesized companion bindings. Pure — never mutates the input.",
+          "members": []
+        },
+        {
+          "name": "owner_entity_name_of",
+          "kind": "function",
+          "signature": "(decl: 'EntityDecl') -> 'str'",
+          "docstring": "The owner's wire entityName — class-derived exactly like the reference\n(`snake(owner.name.replace(/Entity$/, \"\"))`).",
+          "members": []
+        },
+        {
+          "name": "reason_graph_table_name",
+          "kind": "function",
+          "signature": "(owner_table: 'str', parent_field: 'str') -> 'str'",
+          "docstring": "",
+          "members": []
+        },
+        {
+          "name": "reason_vocabulary_table_name",
+          "kind": "function",
+          "signature": "(owner_table: 'str', parent_field: 'str') -> 'str'",
+          "docstring": "Deterministic companion table names — the derivation contract the DDL\npatches, the seeds and the write-path enforcement all share.",
+          "members": []
+        },
+        {
+          "name": "v_graph_body",
+          "kind": "function",
+          "signature": "(raw, entity_name: 'str', is_update: 'bool') -> 'dict'",
+          "docstring": "Graph row (L1): code + sort + condition(nullable jsonb) + value(jsonb).\nUpdate: version mandatory, every content field optional.",
+          "members": []
+        },
+        {
+          "name": "v_vocab_body",
+          "kind": "function",
+          "signature": "(raw, entity_name: 'str', is_update: 'bool') -> 'dict'",
+          "docstring": "Vocabulary row (L2): code + label_key + sort — the DictEntityBase\nshape. Update: code immutable (never in the writable set), version\nmandatory. Returns the {entity} envelope the router contract carries.",
+          "members": []
+        }
+      ]
+    },
+    {
+      "name": "primebrick_dal.schema_diff",
+      "docstring": "schema_diff — python port of the reference schema-diff pipeline\n(primebrick-dal-v3/src/schema-diff/): entity intent → canonical snapshot →\ndiff → SQL patch emission. Byte fidelity is the contract — the conformance\ntribunal measures the emission byte-exactly against the TypeScript reference\n(fabric-spec surface `schema-ddl-generation`).\n\nPublic surface mirrors the reference module index:\n- build_entity_snapshot — entity metas → canonical intent snapshot\n- compare_snapshots — intent vs catalog → the meta diff\n- build_sql_patch_from_meta_diff — the patch bytes\n- table_key — the `schema.name` key shape",
+      "symbols": []
+    },
+    {
+      "name": "primebrick_dal.schema_diff.compare",
+      "docstring": "compare.py — python port of schema-snapshot.ts compareSnapshots: compare\ncanonical JSON snapshots — 'intent' (entity metadata) vs PostgreSQL catalog.\n\nThe creation plane (empty database snapshot) exercises only the table-level\npartitioning; the shared-table machinery (rename heuristics, type/nullability/\ndefault/index/fk comparison) is the evolution plane — ported byte-faithfully\nhere so the compare is a full mirror, never a silent subset.",
+      "symbols": [
+        {
+          "name": "compare_snapshots",
+          "kind": "function",
+          "signature": "(entity_snap: 'dict', db_snap: 'dict') -> 'dict'",
+          "docstring": "",
+          "members": []
+        }
+      ]
+    },
+    {
+      "name": "primebrick_dal.schema_diff.emit",
+      "docstring": "emit.py — python port of emit-sql-patch.ts: patch emitter v2 —\nentity intent → SQL with execution sections.\n\nOutput shape (the engine parses the pragmas):\n    -- pb:requires-review        ← present iff review-statements exist\n    safe section                 ← tx-wrapped DDL\n    -- pb:begin-no-transaction   ← CREATE INDEX CONCURRENTLY on EXISTING tables\n    -- pb:end-no-transaction\n    review section               ← renames / ALTER TYPE / FK adds on existing…\n    warnings                     ← DB-only objects, never emitted as DDL\n\nByte fidelity is the contract — whitespace, quoting, section assembly and\nthe final newline-collapse are replicated exactly.",
+      "symbols": [
+        {
+          "name": "build_sql_patch_from_meta_diff",
+          "kind": "function",
+          "signature": "(entity_snap: 'dict', diff: 'dict') -> 'str'",
+          "docstring": "Best-effort SQL to move the TARGET database toward entity intent.\nDestructive changes (DROP) are never emitted — DB-only objects are WARNs.",
+          "members": []
+        }
+      ]
+    },
+    {
+      "name": "primebrick_dal.schema_diff.entity_snapshot",
+      "docstring": "entity_snapshot.py — python port of build-entity-snapshot.ts: the canonical\nentity-intent snapshot for a service's entity registry.\n\nAdaptation note (python): the reference consumes the EntityClass registry and\nre-resolves the meta per class via getEntityPersistenceMeta; the python lane\nALREADY derives the persistence meta byte-exactly (entity-meta-derivation\ntribunal, 66/66) so this port consumes the derived metas directly — the input\nis the same semantic content one pipeline stage later.\n\nType-resolution adaptation: the TS production path resolves the column type\nthrough resolvePgTypeForSchema (explicit pgType → semantic pin → TS annotation,\nmodifiers folded). The python derivation resolves the SAME cascade at\nderivation time (runtime cascade — annotations are erased at transpile in the\nreference too) and stamps it as `inferredPgType` with modifiers folded; for\nevery census column (explicit pgType or semantic pins) the two resolutions\nare byte-identical, so this port consumes `inferredPgType` — documented\ndivergence: none.",
+      "symbols": [
+        {
+          "name": "build_entity_snapshot",
+          "kind": "function",
+          "signature": "(metas, generated_at: 'str') -> 'dict'",
+          "docstring": "Canonical entity-intent snapshot. Input: iterable of persistence metas\n(python derive_persistence_meta output). Mirror of the reference loop —\nincluding the FLE artifact derivation (piece 13, F13.1=B ratified).",
+          "members": []
+        }
+      ]
+    },
+    {
+      "name": "primebrick_dal.schema_diff.rename_heuristics",
+      "docstring": "rename_heuristics.py — python port of schema-rename-heuristics.ts:\npairwise rename detection between 'entity-only' and 'database-only' column\nnames. Deterministic rule ladder (no numeric weights): strictest tier first,\nthen greedy 1:1 with stable tie-breaks (PK pair preferred, then lexicographic\ncolumn names).\n\nByte-fidelity notes:\n- TS localeCompare on ASCII identifiers agrees with python codepoint ordering.\n- Sets in JS iterate in insertion order — python uses insertion-ordered\n  structures where iteration is contract-visible.",
+      "symbols": [
+        {
+          "name": "classify_rename_pair",
+          "kind": "function",
+          "signature": "(e_meta: 'dict', d_meta: 'dict')",
+          "docstring": "Assigns the single strictest tier that applies, or None if no rule matches.",
+          "members": []
+        },
+        {
+          "name": "find_likely_renames",
+          "kind": "function",
+          "signature": "(schema, table, entity_only, database_only, entity_columns, database_columns)",
+          "docstring": "Greedy 1:1 matching: process tiers 0→n, within each tier stable order,\nno floats. Uses ordinal indexing to avoid scanning all DB-only columns\nfor every entity-only column.",
+          "members": []
+        }
+      ]
+    },
+    {
+      "name": "primebrick_dal.schema_diff.type_normalize",
+      "docstring": "type_normalize.py — python port of schema-type-normalize.ts: normalize\nPostgreSQL physical types for comparisons (PostGIS, arrays, aliases).\n\nByte-fidelity notes:\n- TS `(x ?? \"\").toLowerCase()` becomes a None-safe helper.\n- TS regex for vector dimension extraction — python re.search equivalent.",
+      "symbols": [
+        {
+          "name": "comparable_pg_type",
+          "kind": "function",
+          "signature": "(meta: 'dict') -> 'str'",
+          "docstring": "Build a stable string for equality checks across entity hints and\ncatalog introspection. Input keys mirror the TS Pick: typname,\ntypcategory, dataType, formatType.",
+          "members": []
+        },
+        {
+          "name": "normalize_default_expr",
+          "kind": "function",
+          "signature": "(expr)",
+          "docstring": "Canonicalize a column DEFAULT expression for snapshot comparison.\npg_get_expr de-parses stored defaults into PG's canonical form while the\nentity side authors raw SQL — strip ::<type> casts and redundant outer\nparens, collapse whitespace — strictly outside single-quoted literals.\nNone = no default (or unknown).",
+          "members": []
+        },
+        {
+          "name": "types_compatible_for_rename",
+          "kind": "function",
+          "signature": "(a: 'dict', b: 'dict') -> 'bool'",
+          "docstring": "True if two metas are 'same enough' for rename pairing (not for strict\nmigration).",
+          "members": []
+        }
+      ]
+    },
+    {
+      "name": "primebrick_dal.schema_diff.types",
+      "docstring": "types.py — python port of schema-types.ts: the shared shapes for entity\nvs database schema snapshots.\n\nPython carries the shapes as plain dicts — the TS type declarations exist\nto constrain the TS compiler; the contractual content is the KEY SET and\nthe value semantics, documented here against the reference:\n\nSchemaColumnMeta dict keys (all optional unless noted):\n    name              (required) SQL identifier\n    ordinalPosition   1-based ordinal — declaration order entity-side\n    dataType          information_schema-style or entity hint\n    typname           physical type name (pg_type.typname semantics)\n    typeOid           pg_type.oid\n    typcategory       pg_type typcategory\n    formatType        pg_catalog.format_type rendering\n    numericPrecision / numericScale\n    isNullable        bool\n    isPrimaryKey      entity @Key / db PK discovery\n    isUnique          entity @Unique → CREATE UNIQUE INDEX in DDL\n    isPostgresIdentity surrogate bigint identity\n    defaultSql        SQL DEFAULT expression (raw)\n    propertyKey       entity-side backing property\n\nSchemaIndexMeta dict keys: name, columns (list), using, opclass, where,\nisUnique, nullsNotDistinct, sort, nulls, with (dict), expressions,\ndefinition, isConstraint.\n\nSchemaForeignKeyMeta dict keys: name, column, refSchema, refTable,\nrefColumn, onDelete, onUpdate.\n\nSchemaTableMeta dict keys: kind (\"table\"), schema, name, entityClassName,\nartifact (\"fle_ext\"|\"fle_crypto_keys\"), isAuditable, partition, retention,\nauditRetention, partitionChildOf, indexes, foreignKeys, columns (dict).\n\nSchemaSnapshot dict keys: version (1), generatedAt, source\n(\"entities\"|\"database\"), capturesDefaults, tables (dict keyed by\n`schema.name` via table_key).",
+      "symbols": [
+        {
+          "name": "table_key",
+          "kind": "function",
+          "signature": "(schema: str, name: str) -> str",
+          "docstring": "",
+          "members": []
+        }
+      ]
+    },
+    {
+      "name": "primebrick_dal.schema_domain",
+      "docstring": "Schema domain — the multi-schema guard + resolution layer, python port.\n\nContract truth (extracted in golden/schema-domain/vectors.json — measured,\nnever assumed):\n\n- configure validates at construction: non-empty schemas, ident shape\n  `^[a-z_][a-z0-9_]*$` for schemas AND sharedTables — violations throw\n  verbatim before any resolution exists\n- resolve: the explicit entity schema pin wins, otherwise the domain primary\n  (schemas[0]), otherwise the legacy fallback \"public\" when NO domain is\n  configured (the guard is deliberately inert for standalone tooling)\n- a pinned/extracted schema outside the declared domain throws — UNLESS the\n  table is shared: platform shared tables (user_profiles, translations,\n  service_registry) are exempt by construction, plus caller-declared ones\n- error vocabulary is contractual: SchemaDomainViolationError, code\n  SCHEMA_DOMAIN_VIOLATION, exact message shapes including the embedded\n  regex text and the JS-style allowed-list join\n\nConnection session contract (measured live on PG): every pooled connection\ncarries `SET search_path TO <schemas…, public>` (public always last — type\nresolution, never data fallback), statement_timeout (ms, only when defined\nand non-zero), application_name (single-quote-escaped).",
+      "symbols": [
+        {
+          "name": "SchemaDomain",
+          "kind": "class",
+          "signature": "(schemas: 'list', shared_tables: 'list')",
+          "docstring": "",
+          "members": []
+        },
+        {
+          "name": "SchemaDomainViolationError",
+          "kind": "class",
+          "signature": "(message: 'str', details: 'dict | None' = None)",
+          "docstring": "Mirror of the reference error: carries js_name + code for the\ncross-language error vocabulary (testee error projection).",
+          "members": []
+        },
+        {
+          "name": "configure_connection_session",
+          "kind": "function",
+          "signature": "(conn, *, schemas: 'list | None', statement_timeout_ms: 'int | None' = None, application_name: 'str | None' = None) -> 'None'",
+          "docstring": "The on-connect session contract, applied to a psycopg connection:\none concatenated SET chain, same as the reference pool handler —\nsearch_path = unique(schemas…, public) with public always last;\nstatement_timeout only when defined and non-zero; application_name\nsingle-quote-escaped.",
+          "members": []
+        },
+        {
+          "name": "configure_schema_domain",
+          "kind": "function",
+          "signature": "(schemas, shared_tables=None) -> 'SchemaDomain'",
+          "docstring": "Construction-time validation — verbatim violation vocabulary.",
+          "members": []
+        },
+        {
+          "name": "get_schema_domain",
+          "kind": "function",
+          "signature": "() -> 'SchemaDomain | None'",
+          "docstring": "",
+          "members": []
+        },
+        {
+          "name": "reset_schema_domain",
+          "kind": "function",
+          "signature": "() -> 'None'",
+          "docstring": "Test hook — clears the configured domain.",
+          "members": []
+        },
+        {
+          "name": "resolve_entity_schema",
+          "kind": "function",
+          "signature": "(table_schema=None, table_name=None, fallback='public') -> 'str'",
+          "docstring": "The pin wins, then the domain primary, then the legacy fallback.\nOutside-domain schemas throw — shared tables exempt.",
+          "members": []
+        }
+      ]
+    },
+    {
+      "name": "primebrick_dal.sqlgen",
+      "docstring": "sqlgen.py — SQL generators for the Repository write/read operations.\n\nPure builders: every operation returns an ordered list of steps\n`[(sql, params), ...]` — the exact text the client would send, byte-exact\nagainst the fabric-spec sql-generation golden vectors. No execution, no I/O.\n\nConstruction rules reverse-engineered from the contract (never guessed):\n\n* params are allocated LOGICALLY per operation (write positions first, then\n  identity, then version) — their $N numbering does not follow the textual\n  order of appearance across the CTE chain, it follows the write positions.\n* integer-typed temp-table slots coerce bigint inputs to number semantics\n  (in python: float — the honest analog of the TS `number` descriptor).\n* audit stamps use `clock_timestamp()` inline, never a param.\n* single-row add does NOT write `version` (server default); bulk add writes\n  version=1 explicitly as a number param.",
+      "symbols": [
+        {
+          "name": "PgTypeCoercion",
+          "kind": "class",
+          "signature": "()",
+          "docstring": "int for integer-typed slots means number-semantics coercion:\nthe value is emitted as float so its wire descriptor is `number`\n— mirroring the TS reference where the slot IS a JS number.",
+          "members": [
+            {
+              "name": "number",
+              "kind": "method",
+              "signature": "(v) -> 'float'",
+              "docstring": ""
+            }
+          ]
+        },
+        {
+          "name": "build_add",
+          "kind": "function",
+          "signature": "(entity: 'EntityDecl', values: 'dict', actor: 'str') -> 'list'",
+          "docstring": "",
+          "members": []
+        },
+        {
+          "name": "build_add_many",
+          "kind": "function",
+          "signature": "(entity: 'EntityDecl', rows: 'list', actor: 'str') -> 'list'",
+          "docstring": "",
+          "members": []
+        },
+        {
+          "name": "build_delete",
+          "kind": "function",
+          "signature": "(entity: 'EntityDecl', match: 'dict', actor: 'str') -> 'list'",
+          "docstring": "",
+          "members": []
+        },
+        {
+          "name": "build_delete_many",
+          "kind": "function",
+          "signature": "(entity: 'EntityDecl', rows: 'list', actor: 'str') -> 'list'",
+          "docstring": "",
+          "members": []
+        },
+        {
+          "name": "build_find_all",
+          "kind": "function",
+          "signature": "(entity: 'EntityDecl', include_deleted: 'bool' = False) -> 'list'",
+          "docstring": "",
+          "members": []
+        },
+        {
+          "name": "build_find_by_uuid",
+          "kind": "function",
+          "signature": "(entity: 'EntityDecl', uuid: 'str') -> 'list'",
+          "docstring": "",
+          "members": []
+        },
+        {
+          "name": "build_update",
+          "kind": "function",
+          "signature": "(entity: 'EntityDecl', payload: 'dict', actor: 'str') -> 'list'",
+          "docstring": "",
+          "members": []
+        },
+        {
+          "name": "build_update_many",
+          "kind": "function",
+          "signature": "(entity: 'EntityDecl', rows: 'list', actor: 'str') -> 'list'",
+          "docstring": "",
+          "members": []
+        },
+        {
+          "name": "generate",
+          "kind": "function",
+          "signature": "(entity: 'EntityDecl', operation: 'str', args: 'dict', actor: 'str') -> 'list'",
+          "docstring": "",
+          "members": []
+        }
+      ]
+    },
+    {
+      "name": "primebrick_dal.typemap",
+      "docstring": "typemap.py — pg type mapping (python port of dal-pg type-parsers/column-pg-io\nsemantics), measured against the fabric-spec type-mapping golden vectors.\n\nThree conversion planes, transcribed from the contract — never guessed:\n\n* driver  — pg wire text → driver-native value. numeric stays VERBATIM STRING\n  at this plane (scale preserved, never parsed); json/jsonb parse with JS\n  number semantics INCLUDING the precision loss the contract pins honestly;\n  timestamp-without-tz interprets in the session zone (Europe/Rome pinned).\n* hydrate — driver value → entity value, directed by pg_type. numeric becomes\n  decimal here (and only here); vector text becomes a Vector.\n* param   — entity value → pg parameter form. decimal drops its marker;\n  jsonb serialization coerces bigint through float64 (precision loss pinned).\n* wire    — entity value → ext-json wire form. decimal self-describes with\n  the trailing d; bytea degrades to an index-keyed object (the JS serialization\n  quirk the contract pins); vector erases to a plain array.\n\nPython type doctrine (ratified in the plan): number→float, bigint→int,\ndecimal→decimal.Decimal, instant→aware datetime UTC, bytea→bytes,\nvector→Vector (a class, never a plain list).",
+      "symbols": [
+        {
+          "name": "DecimalError",
+          "kind": "class",
+          "signature": "",
+          "docstring": "Mirrors the reference error vocabulary — the neg vectors compare the\nrendered text, so the class name is part of the contract surface.",
+          "members": []
+        },
+        {
+          "name": "Vector",
+          "kind": "class",
+          "signature": "(values)",
+          "docstring": "pgvector value — a distinct type, never a plain list: the wire plane\nerases it to an array, but hydration must tell it apart from one.",
+          "members": [
+            {
+              "name": "from_text",
+              "kind": "method",
+              "signature": "(cls, text: 'str') -> \"'Vector'\"",
+              "docstring": ""
+            },
+            {
+              "name": "literal",
+              "kind": "method",
+              "signature": "(self) -> 'str'",
+              "docstring": ""
+            }
+          ]
+        },
+        {
+          "name": "dec",
+          "kind": "function",
+          "signature": "(text) -> 'Decimal'",
+          "docstring": "decimal constructor with the reference fail-closed vocabulary:\nnon-finite inputs reject with the exact contractual error text.",
+          "members": []
+        },
+        {
+          "name": "driver_parse",
+          "kind": "function",
+          "signature": "(oid, pg_type: 'str', wire: 'str', tz: 'str | None' = None)",
+          "docstring": "oid-directed wire parse — mirrors ensureTypeParsers behavior.",
+          "members": []
+        },
+        {
+          "name": "hydrate",
+          "kind": "function",
+          "signature": "(pg_type: 'str', value)",
+          "docstring": "",
+          "members": []
+        },
+        {
+          "name": "js_number_to_string",
+          "kind": "function",
+          "signature": "(f: 'float') -> 'str'",
+          "docstring": "",
+          "members": []
+        },
+        {
+          "name": "to_param",
+          "kind": "function",
+          "signature": "(pg_type: 'str', value)",
+          "docstring": "",
+          "members": []
+        },
+        {
+          "name": "to_wire",
+          "kind": "function",
+          "signature": "(value)",
+          "docstring": "The JSON-roundtrip degradation, replicated type by type from the\ncontract — decimal self-describes, bytea degrades to an index-keyed\nobject, vector erases to a plain array.",
+          "members": []
+        }
+      ]
+    },
+    {
+      "name": "primebrick_dal.types_uuid",
+      "docstring": "uuid v7 generation — python mirror of the reference types/uuid.ts.\n\nByte-faithful bit layout: 48 bits of unix-ms timestamp, version 7, 12 bits\nof randomness (randA), variant 10, 62 bits of randomness (randB). The python\nbrick runtime floor is 3.13 — stdlib uuid7 does not exist there (3.14+), so\nthe construction is explicit, exactly like the reference: no dependency, no\nassumption, same physics.\n\nWhy app-side generation exists at all (FLE write path, piece 4.1): the key\nsubject must exist BEFORE sealing — an omitted uuid cannot wait for the\nserver-side uuidv7() default because the ciphertext binds the subject into\nthe envelope and the GCM AAD. Generated here, it rides the base insert.",
+      "symbols": [
+        {
+          "name": "new_uuid_v7",
+          "kind": "function",
+          "signature": "() -> str",
+          "docstring": "",
+          "members": []
+        }
+      ]
+    }
+  ]
+}
