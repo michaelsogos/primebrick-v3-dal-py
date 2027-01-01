@@ -294,6 +294,11 @@ class EntityService:
                  display=None, cache_integration=None, _write_lock=None, _event_buffer=None):
         self.conn = conn
         self.entity = entity
+        # `@Relation` facet wiring (W3 authoring-verbs-closure) — mirror of the
+        # reference domain-service construction (getRelationFacet class-meta
+        # read): the router serves it as meta.relation and nav excludes edge
+        # entities from the menu. None for every ordinary entity.
+        self.relation_facet = getattr(entity, "relation", None)
         self.meta = meta or {}
         self.actor = actor
         # ── ref-display registration (W-REFJOIN — mirror of entity-service.ts:793

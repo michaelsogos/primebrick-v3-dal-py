@@ -537,10 +537,57 @@ def with_column_constraints(meta, entity):
         fixed["default_visible"] = False
         columns[uid_idx] = fixed
 
+    # ── relation entities — directed edges have no single-column identity
+    # (column-constraints.ts:1214-1262 byte-exact port): no display_field,
+    # no display_name, ends served + immutable-injected, no pinned column —
+    # and EXEMPT from the pinned-identity requirement below.
+    relation = getattr(persistence, "relation", None)
+    if relation is not None:
+        if meta.get("display_field") is not None:
+            raise Error(
+                f"withColumnConstraints[{cls}]: relation entities never declare display_field — "
+                "a directed parent→child edge has no single-column identity; the display is viewpoint-dependent (relation facet)"
+            )
+        if meta.get("display_name") is not None:
+            raise Error(
+                f"withColumnConstraints[{cls}]: relation entities never declare display_name — "
+                "a static template would fork the viewpoint-dependent display contract owned by the relation facet"
+            )
+        role_keys = [
+            ("parent_field", relation["parent_field"]),
+            ("child_field", relation["child_field"]),
+        ]
+        if relation.get("type_field") is not None:
+            role_keys.append(("type_field", relation["type_field"]))
+        for role, key in role_keys:
+            idx = next((i for i, c in enumerate(columns) if c["key"] == key), -1)
+            if idx == -1:
+                raise Error(
+                    f'withColumnConstraints[{cls}]: @Relation {role} "{key}" is not a served column — '
+                    "relation facet fields must resolve to served columns (never hidden:true, never absent)"
+                )
+            if role != "type_field":
+                c = columns[idx]
+                if c.get("immutable") is not None and c.get("immutable") is not True:
+                    authored = "true" if c["immutable"] is True else "false" if c["immutable"] is False else str(c["immutable"])
+                    raise Error(
+                        f'withColumnConstraints[{cls}]: @Relation end column "{key}" authors immutable:{authored} — '
+                        "the facet owns end mutability (ends are create-set, frozen afterwards)"
+                    )
+                updated = dict(c)
+                updated["immutable"] = True
+                columns[idx] = updated
+        pinned = next((c for c in columns if c.get("sticky") is True and c.get("hideable") is False), None)
+        if pinned is not None:
+            raise Error(
+                f"withColumnConstraints[{cls}]: relation entities carry no pinned column — "
+                f"\"{pinned['key']}\" authors sticky:true + hideable:false; the edge's identity is composite and viewpoint-dependent"
+            )
+
     # pinned identity column — declared, or derived from display_field
     has_pin = any(c.get("sticky") is True and c.get("hideable") is False for c in columns)
     display_field = meta.get("display_field")
-    if not has_pin:
+    if not has_pin and relation is None:
         df_idx = next((i for i, c in enumerate(columns) if display_field is not None and c["key"] == display_field), -1)
         if df_idx == -1:
             if display_field is None:

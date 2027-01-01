@@ -39,12 +39,12 @@ Composition root — empty on purpose, mirror of the TS EntityBase. `class Custo
 |----------|-----------|-------------|
 | `canonical_pg_type` | `(t: str) -> str` | Fold alias spellings to canonical names — mirror of canonicalPgType. |
 | `column` | `(**kwargs) -> ColumnSpec` | `vat_number: str = column(length=100, nullable=False, unique=True)` — |
-| `derive_entity_decl` | `(cls, table: str \| None, schema: str \| None, unique_indexes: list \| None = None, events=None) -> EntityDecl` | The derivation — runs at class-definition time inside @entity. Every |
-| `entity` | `(table: str \| None = None, *, schema: str \| None = None, audit_trail: bool = False, unique_indexes: list \| None = None, events=None)` | `@entity("customer", schema="crm")` — the class decorator. Derives the |
+| `derive_entity_decl` | `(cls, table: str \| None, schema: str \| None, unique_indexes: list \| None = None, events=None, relation=None) -> EntityDecl` | The derivation — runs at class-definition time inside @entity. Every |
+| `entity` | `(table: str \| None = None, *, schema: str \| None = None, audit_trail: bool = False, unique_indexes: list \| None = None, events=None, relation=None)` | `@entity("customer", schema="crm")` — the class decorator. Derives the |
 | `is_not_column` | `() -> ColumnSpec` | `scratch: str = is_not_column()` — the field is NOT a column, mirror of |
 | `key` | `(**kwargs) -> ColumnSpec` | `uuid: UUID = key(pg_type="uuid")` — the primary key specifier. |
 | `pg_type_from_annotation` | `(annotation) -> str \| None` | Annotation → base pg type — mirror of pgTypeFromAnnotation. |
-| `public_entity` | `(table: str \| None = None, *, events=None)` | `@public_entity("shared_dict")` — declares the entity on the cross-service |
+| `public_entity` | `(table: str \| None = None, *, events=None, relation=None)` | `@public_entity("shared_dict")` — declares the entity on the cross-service |
 
 ## `primebrick_dal.display_template`
 
@@ -71,7 +71,7 @@ entity.py — entity declaration model (python port of the dal-pg semantics).
 | `is_audit_actor` | `property` | Audit ACTOR columns (`*_by`) — the governed audit.actors vocabulary |
 | `is_audited` | `property` | The `audited` section fact — audit/deletable stamps all carry it. |
 
-### `EntityDecl(entity_class: str, table: str, schema: str, columns: tuple, domain_columns: tuple, audit_trail: bool = False, calculated: object = None, reason_vocabulary_of: object = None, unique_indexes: object = None, events: object = None) -> None`
+### `EntityDecl(entity_class: str, table: str, schema: str, columns: tuple, domain_columns: tuple, audit_trail: bool = False, calculated: object = None, reason_vocabulary_of: object = None, unique_indexes: object = None, events: object = None, relation: object = None) -> None`
 
 The generator-facing entity declaration. `columns` is the canonical ordered inventory; `domain_columns` the declaration-order writable fields (name, note, enabled for the conformance entity).
 

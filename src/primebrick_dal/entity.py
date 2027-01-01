@@ -172,6 +172,14 @@ class EntityDecl:
     # silences the listed actions only; None = absent = emitting (the default
     # by design — entityEventsEnabled events.ts:185-191).
     events: object = None
+    # `@Relation()` mirror (W3 authoring-verbs-closure) — the directed
+    # parent→child edge facet {"parent_field", "child_field", "type_field"?,
+    # "hierarchical"?} (RelationFacet core entity-meta.ts:1439-1444). None =
+    # ordinary entity. The facet rides the class registry (exactly like the
+    # reference — the derivation output never carries it); consumers: the
+    # merge reshape (no single-column identity) and the service wiring
+    # (router serves meta.relation, nav excludes edge entities).
+    relation: object = None
 
     @property
     def key_column(self) -> Column:
