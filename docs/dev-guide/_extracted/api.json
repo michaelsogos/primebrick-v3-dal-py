@@ -590,7 +590,7 @@
         {
           "name": "WriteEntityMeta",
           "kind": "class",
-          "signature": "(entity_class, table, schema, columns, domain_order, audit_trail=True, reason_vocabulary_of=None, unique_indexes=None)",
+          "signature": "(entity_class, table, schema, columns, domain_order, audit_trail=True, reason_vocabulary_of=None, unique_indexes=None, relation=None)",
           "docstring": "Declaration-order column inventory with audit roles — the python\nmirror of the reference persistence meta for the write path.",
           "members": [
             {

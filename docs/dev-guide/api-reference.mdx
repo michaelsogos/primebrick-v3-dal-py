@@ -224,7 +224,7 @@ Common base class for all non-exit exceptions.
 
 ### `WriteColumn(name, pg_type='text', role=None, unique=False, key=False, field_secured=False, reason_of=None, unique_group=None, default_sql=None, seq_bound=None, length=None, write_mode=None)`
 
-### `WriteEntityMeta(entity_class, table, schema, columns, domain_order, audit_trail=True, reason_vocabulary_of=None, unique_indexes=None)`
+### `WriteEntityMeta(entity_class, table, schema, columns, domain_order, audit_trail=True, reason_vocabulary_of=None, unique_indexes=None, relation=None)`
 
 Declaration-order column inventory with audit roles — the python mirror of the reference persistence meta for the write path.
 
