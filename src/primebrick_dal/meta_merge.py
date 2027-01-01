@@ -266,6 +266,53 @@ def with_column_constraints(meta, entity):
                 f'withColumnConstraints[{cls}]: column "{col["key"]}" restates derived prop(s) {", ".join(restated)} — '
                 "the entity class is the source; remove the authored value(s)"
             )
+        # depends_on — ONE declared edge to a PHYSICAL sibling column (the pivot
+        # is a stored value on the same record). Pure validation + verbatim
+        # pass-through — byte-exact mirror of column-constraints.ts:545-600:
+        # interactive facets require a SERVED pivot; prop-reading facets
+        # require the pivot declared type:"ref" with ref.entity.
+        dep = col.get("depends_on")
+        if dep is not None:
+            if dep.get("field") not in phys_by_key:
+                raise Error(
+                    f'withColumnConstraints[{cls}]: column "{col["key"]}" depends_on.field "{dep.get("field")}" must name a physical column on the entity class — '
+                    "the pivot is a stored sibling value on the same record"
+                )
+            disabled_when_prop = (dep.get("disabled_when") or {}).get("prop") if isinstance(dep.get("disabled_when"), dict) else None
+            if dep.get("field") in hidden_keys and (
+                dep.get("filter_field") is not None
+                or dep.get("control_prop") is not None
+                or disabled_when_prop is not None
+            ):
+                raise Error(
+                    f'withColumnConstraints[{cls}]: column "{col["key"]}" depends_on.field "{dep.get("field")}" names a hidden column — '
+                    "interactive facets (filter_field / control_prop / disabled_when.prop) require a served pivot; only record-reading gates (set/equals/not/values) may use one"
+                )
+            if (
+                dep.get("filter_field") is not None
+                and col.get("type") != "ref"
+                and not isinstance(col.get("options_source"), dict)
+            ):
+                raise Error(
+                    f'withColumnConstraints[{cls}]: column "{col["key"]}" declares depends_on.filter_field on type "{col.get("type")}" — '
+                    'filter_field scopes the options of a type:"ref" column (server-side /list filter) or of an entity-backed options_source column (client-side dictionary scoping) — meaningless elsewhere'
+                )
+            if dep.get("control_prop") is not None and col.get("type") == "ref":
+                raise Error(
+                    f'withColumnConstraints[{cls}]: column "{col["key"]}" declares depends_on.control_prop on a type:"ref" column — '
+                    "a ref column's control is structurally entity_ref; a data-driven format is meaningless here"
+                )
+            if dep.get("control_prop") is not None or disabled_when_prop is not None:
+                pivot_col = next(
+                    (c for c in meta.get("columns", []) if c["key"] == dep.get("field") and not c.get("hidden")),
+                    None,
+                )
+                if pivot_col is None or pivot_col.get("type") != "ref" or not (pivot_col.get("ref") or {}).get("entity"):
+                    raise Error(
+                        f'withColumnConstraints[{cls}]: column "{col["key"]}" depends_on reads a prop of the pivot row (control_prop/disabled_when.prop) — '
+                        f'pivot "{dep.get("field")}" must be declared type:"ref" with ref.entity (the row is fetched from its options delegate)'
+                    )
+
         # @SequenceField — the binding is a class fact like ref/type:
         # format:"sequence" and seq.uuid/seq.name are DERIVED (the entity owns
         # them). The surface-config half (seq.modes/default_mode/allow_create)
