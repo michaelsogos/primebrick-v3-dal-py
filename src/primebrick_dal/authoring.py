@@ -48,7 +48,7 @@ from .entity import (
     Column,
     EntityDecl,
 )
-from .meta_derivation import derive_persistence_meta, materialize_decl as _machine_materialize  # noqa: F401
+from .meta_derivation import _UNSET, derive_persistence_meta, materialize_decl as _machine_materialize  # noqa: F401
 
 # ─── annotation → pg base type — exact mirror of entity-ts-to-pg.ts ─────────
 
@@ -165,6 +165,7 @@ class ColumnSpec:
         personal_data: bool = False,
         clone: str | None = None,
         reason_of: str | None = None,
+        foreign_key=None,
     ):
         self.pg_type = pg_type
         self.length = length
@@ -219,6 +220,46 @@ class ColumnSpec:
         self.secured_hot = secured_hot
         self.personal_data = personal_data
         self.clone = clone
+        # @ForeignKey mirror (W4 authoring-verbs-closure) — the physical
+        # REFERENCES declaration: string form names the target table in the
+        # entity's own schema; the dict form carries the edge shapes the
+        # wire machine measures plus the TS opts (column/on_delete/on_update/
+        # name — snake authoring keys, camel machine keys downstream).
+        # Eager validation is the file doctrine — malformed shapes refuse at
+        # class-definition time, never drift downstream.
+        self.foreign_key = None
+        if foreign_key is not None:
+            if isinstance(foreign_key, str):
+                if not foreign_key:
+                    raise TypeError("foreign_key table name must be non-empty — the REFERENCES target is declared, never implied")
+                self.foreign_key = {"table": foreign_key}
+            elif isinstance(foreign_key, dict):
+                fk_actions = {"restrict", "cascade", "set_null", "set_default", "no_action"}
+                unknown = set(foreign_key) - {"table", "column", "on_delete", "on_update", "name", "target_partitioned", "target_no_key"}
+                if unknown:
+                    raise TypeError(
+                        f"foreign_key carries unknown key(s) {sorted(unknown)} — "
+                        "the legal keys are table, column, on_delete, on_update, name, target_partitioned, target_no_key"
+                    )
+                if not isinstance(foreign_key.get("table"), str) or not foreign_key["table"]:
+                    raise TypeError('foreign_key requires a non-empty "table" — the REFERENCES target table in the entity schema')
+                for action_key in ("on_delete", "on_update"):
+                    if foreign_key.get(action_key) is not None and foreign_key[action_key] not in fk_actions:
+                        raise TypeError(
+                            f'foreign_key {action_key} "{foreign_key[action_key]}" is outside the closed vocabulary — '
+                            "one of restrict, cascade, set_null, set_default, no_action (ForeignKeyAction entity-decorators.ts:129)"
+                        )
+                for str_key in ("column", "name"):
+                    if foreign_key.get(str_key) is not None and (not isinstance(foreign_key[str_key], str) or not foreign_key[str_key]):
+                        raise TypeError(f'foreign_key "{str_key}" must be a non-empty string when present')
+                for bool_key in ("target_partitioned", "target_no_key"):
+                    if foreign_key.get(bool_key) is not None and not isinstance(foreign_key[bool_key], bool):
+                        raise TypeError(f'foreign_key "{bool_key}" must be a boolean when present')
+                self.foreign_key = dict(foreign_key)
+            else:
+                raise TypeError(
+                    f"foreign_key must be a target table name string or a spec dict — got {foreign_key!r}"
+                )
         self.capture_order = next(ColumnSpec._order_counter)
 
 
@@ -416,10 +457,49 @@ class Clonable(EntityBase):
     cloned_by: str | None = ColumnSpec(pg_type="text", nullable=True, clone="cloned_by", ref_entity="user_profile")
 
 
-def public_entity(table: str | None = None):
+def public_entity(table: str | None = None, *, events=None, relation=None):
     """`@public_entity("shared_dict")` — declares the entity on the cross-service
-    `public` schema, mirror of TS `@PublicEntity`."""
-    return entity(table, schema="public")
+    `public` schema, mirror of TS `@PublicEntity` — which accepts the same
+    events options as `@Entity` (entity-decorators.ts:613-620)."""
+    return entity(table, schema="public", events=events, relation=relation)
+
+
+# ─── events opt-out validation (W1 authoring-verbs-closure) ────────────────
+
+
+def _validate_events_decl(table_label: str, events) -> None:
+    """Eager validation of the `@entity(events=...)` opt-out — the file's own
+    doctrine (write_mode precedent): a malformed config is a boot error at
+    class-definition time, never a runtime surprise mid-write. Mirror of the
+    TS EntityEventsConfig shape (events.ts:123): False, or {"except": [...]}
+    over the closed EntityWriteAction vocabulary."""
+    if events is None or events is False:
+        return
+    from .entity_events import ENTITY_WRITE_ACTIONS
+
+    where = f'@entity("{table_label}") events'
+    if not isinstance(events, dict):
+        raise TypeError(
+            f"{where} must be False or a dict of shape {{'except': [...]}} — "
+            f"got {events!r}; emission is on by design, the opt-out is declared, never implied"
+        )
+    unknown_keys = set(events) - {"except"}
+    if unknown_keys:
+        raise TypeError(
+            f"{where} carries unknown keys {sorted(unknown_keys)} — "
+            'the only legal key is "except" (events.ts EntityEventsConfig)'
+        )
+    except_list = events.get("except")
+    if except_list is None:
+        return
+    if not isinstance(except_list, (list, tuple)):
+        raise TypeError(f'{where}["except"] must be a list of write actions — got {except_list!r}')
+    for action in except_list:
+        if action not in ENTITY_WRITE_ACTIONS:
+            raise TypeError(
+                f'{where}["except"] carries "{action}" — outside the closed write-action '
+                f"vocabulary {'/'.join(ENTITY_WRITE_ACTIONS)}"
+            )
 
 
 # ─── the @entity derivation ─────────────────────────────────────────────────
@@ -454,7 +534,41 @@ def _collect_annotations(cls) -> dict:
     return {name: collected[name] for name in order}
 
 
-def derive_entity_decl(cls, table: str | None, schema: str | None, unique_indexes: list | None = None) -> EntityDecl:
+def _validate_relation_decl(table_label: str, relation) -> None:
+    """Eager shape validation of the `@entity(relation=...)` facet — the file's
+    own doctrine (write_mode/events precedent): malformed shapes refuse at
+    class-definition time, never drift downstream. The reference type is
+    RelationFacet (core entity-meta.ts:1439-1444): parent_field/child_field
+    mandatory, type_field/hierarchical optional. The CONTENT validation
+    (ends carrying ref, distinct ends) is the derivation machine's own —
+    byte-exact with the reference (entity-decorators.ts:2201-2216)."""
+    if relation is None:
+        return
+    where = f'@entity("{table_label}") relation'
+    if not isinstance(relation, dict):
+        raise TypeError(
+            f"{where} must be a dict {{parent_field, child_field, type_field?, hierarchical?}} — "
+            f"got {relation!r}; the facet declares a directed parent→child edge entity"
+        )
+    unknown_keys = set(relation) - {"parent_field", "child_field", "type_field", "hierarchical"}
+    if unknown_keys:
+        raise TypeError(
+            f'{where} carries unknown key(s) {sorted(unknown_keys)} — '
+            "the only legal keys are parent_field, child_field, type_field, hierarchical (RelationFacet)"
+        )
+    for required in ("parent_field", "child_field"):
+        if not isinstance(relation.get(required), str) or not relation[required]:
+            raise TypeError(
+                f'{where}.{required} must be a non-empty field name — '
+                "both edge ends are mandatory (a directionless edge is no edge)"
+            )
+    if "type_field" in relation and (not isinstance(relation["type_field"], str) or not relation["type_field"]):
+        raise TypeError(f"{where}.type_field must be a non-empty field name when present")
+    if "hierarchical" in relation and not isinstance(relation["hierarchical"], bool):
+        raise TypeError(f"{where}.hierarchical must be a boolean when present")
+
+
+def derive_entity_decl(cls, table: str | None, schema: str | None, unique_indexes: list | None = None, events=None, relation=None) -> EntityDecl:
     """The derivation — runs at class-definition time inside @entity. Every
     annotated field is a column by convention (the TS undecorated-prop rule);
     a ColumnSpec overrides/extends the annotation facts."""
@@ -523,6 +637,7 @@ def derive_entity_decl(cls, table: str | None, schema: str | None, unique_indexe
             secured_hot=spec.secured_hot,
             personal_data=spec.personal_data,
             clone=spec.clone or False,
+            foreign_key=spec.foreign_key,
         )
 
     calculated: dict = {}
@@ -589,6 +704,28 @@ def derive_entity_decl(cls, table: str | None, schema: str | None, unique_indexe
             reg["deletableType"] = col.deletable_type.upper()
         if col.ref_entity is not None:
             reg["refEntity"] = col.ref_entity
+        fkspec = col.foreign_key
+        if fkspec is not None:
+            # mirror of the doc-driven consumption (meta_derivation.py:436-444):
+            # the target is the synthesized same-schema spec; opts cross with
+            # the machine's camel keys (the TS reference vocabulary).
+            from .meta_derivation import _materialize_fk_target
+            tgt = _materialize_fk_target(
+                fkspec["table"],
+                schema or "public",
+                partitioned=bool(fkspec.get("target_partitioned")),
+                no_key=bool(fkspec.get("target_no_key")),
+            )
+            opts = {}
+            if fkspec.get("column") is not None:
+                opts["column"] = fkspec["column"]
+            if fkspec.get("on_delete") is not None:
+                opts["onDelete"] = fkspec["on_delete"]
+            if fkspec.get("on_update") is not None:
+                opts["onUpdate"] = fkspec["on_update"]
+            if fkspec.get("name") is not None:
+                opts["name"] = fkspec["name"]
+            reg["foreignKey"] = {"target": tgt, "opts": opts}
         if col.sequence is not None:
             seq = dict(col.sequence)
             reg["seqBound"] = seq
@@ -627,7 +764,8 @@ def derive_entity_decl(cls, table: str | None, schema: str | None, unique_indexe
     spec.index_specs = {}
     spec.partition_child_of = None
     spec.audit_trail = getattr(cls, "__audit_trail_pin__", False)
-    spec.events = None
+    spec.events = events if events is not None else _UNSET
+    spec.relation = relation
     cols_by_prop = {}
     for name, (annotation, fspec) in fields.items():
         if fspec is not None and fspec.exclude:
@@ -684,10 +822,12 @@ def derive_entity_decl(cls, table: str | None, schema: str | None, unique_indexe
         audit_trail=getattr(cls, "__audit_trail_pin__", False),
         calculated=calculated,
         unique_indexes={u["name"]: {k: v for k, v in u.items() if k != "name"} for u in unique_indexes} if unique_indexes else None,
+        events=events,
+        relation=relation,
     )
 
 
-def entity(table: str | None = None, *, schema: str | None = None, audit_trail: bool = False, unique_indexes: list | None = None):
+def entity(table: str | None = None, *, schema: str | None = None, audit_trail: bool = False, unique_indexes: list | None = None, events=None, relation=None):
     """`@entity("customer", schema="crm")` — the class decorator. Derives the
     canonical EntityDecl at class-definition time and pins it on the class:
     `CustomerEntity.__entity_decl__` — one class feeding every consumer,
@@ -696,6 +836,9 @@ def entity(table: str | None = None, *, schema: str | None = None, audit_trail: 
     `unique_indexes` is the @UniqueIndex class-level mirror (W-UQCOMP.1):
     [{"name": ..., "nulls_not_distinct": bool?, "where": str?, "alive_only": bool?}]
     — the nulls/partial semantics of named composite groups."""
+
+    _validate_events_decl(table or "?", events)
+    _validate_relation_decl(table or "?", relation)
 
     if unique_indexes is not None:
         if not isinstance(unique_indexes, list):
@@ -706,7 +849,7 @@ def entity(table: str | None = None, *, schema: str | None = None, audit_trail: 
 
     def wrap(cls):
         cls.__audit_trail_pin__ = audit_trail
-        cls.__entity_decl__ = derive_entity_decl(cls, table, schema, unique_indexes)
+        cls.__entity_decl__ = derive_entity_decl(cls, table, schema, unique_indexes, events, relation)
         return cls
 
     return wrap

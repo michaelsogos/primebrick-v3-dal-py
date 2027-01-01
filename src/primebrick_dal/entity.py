@@ -61,6 +61,11 @@ class Column:
     clone: object = False           # @CloneField discriminant — cloned_from/cloned_at/cloned_by
     reason_of: Optional[str] = None  # @ReasonOf — this column carries the transition reason OF the named source field
     unique_group: object = None     # composite @Unique("name", order) membership — tuple (name, order); bare unique=True stays the auto single-column group
+    # @ForeignKey mirror (W4 authoring-verbs-closure) — the normalized spec dict
+    # {table, column?, on_delete?, on_update?, name?, target_partitioned?,
+    # target_no_key?}: the physical REFERENCES declaration feeding the
+    # derivation machine (never the logical @Ref — separate concerns).
+    foreign_key: object = None
     # write lifecycle (W-WMODE.1) — mirror of the reference @Column writeMode
     # closed vocabulary: "once" (until-set — writable while empty, frozen the
     # moment it holds a value) / "only" (write-never-read — physically written,
@@ -167,6 +172,19 @@ class EntityDecl:
     # composite groups. Empty/None = every group runs the default contract
     # (NULLS DISTINCT, aliveOnly=deletable on the DDL side).
     unique_indexes: object = None
+    # `@Entity({events})` mirror (W1 authoring-verbs-closure) — the emission
+    # opt-out declaration: False silences every write event, {"except": [...]}
+    # silences the listed actions only; None = absent = emitting (the default
+    # by design — entityEventsEnabled events.ts:185-191).
+    events: object = None
+    # `@Relation()` mirror (W3 authoring-verbs-closure) — the directed
+    # parent→child edge facet {"parent_field", "child_field", "type_field"?,
+    # "hierarchical"?} (RelationFacet core entity-meta.ts:1439-1444). None =
+    # ordinary entity. The facet rides the class registry (exactly like the
+    # reference — the derivation output never carries it); consumers: the
+    # merge reshape (no single-column identity) and the service wiring
+    # (router serves meta.relation, nav excludes edge entities).
+    relation: object = None
 
     @property
     def key_column(self) -> Column:

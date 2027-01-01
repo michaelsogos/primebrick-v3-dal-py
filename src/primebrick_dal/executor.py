@@ -124,7 +124,7 @@ class WriteEntityMeta:
     """Declaration-order column inventory with audit roles — the python
     mirror of the reference persistence meta for the write path."""
 
-    def __init__(self, entity_class, table, schema, columns, domain_order, audit_trail=True, reason_vocabulary_of=None, unique_indexes=None):
+    def __init__(self, entity_class, table, schema, columns, domain_order, audit_trail=True, reason_vocabulary_of=None, unique_indexes=None, relation=None):
         self.entity_class = entity_class
         self.table = table
         self.schema = schema
@@ -144,6 +144,10 @@ class WriteEntityMeta:
         # where, alive_only}} qualifying the composite groups; None/empty =
         # default contract everywhere.
         self.unique_indexes = unique_indexes or {}
+        # `@Relation` facet (W3 authoring-verbs-closure) — when set the write
+        # path composes the pair-direction conflict probes: reversed-direction
+        # collisions raise ERR11 (circular reference), never ERR04.
+        self.relation = relation
 
     def unique_conflict_groups(self):
         """Mirror of the reference uniqueConflictGroups
@@ -263,6 +267,7 @@ def write_meta_from_decl(decl):
         audit_trail=getattr(decl, "audit_trail", False),
         reason_vocabulary_of=getattr(decl, "reason_vocabulary_of", None),
         unique_indexes=getattr(decl, "unique_indexes", None),
+        relation=getattr(decl, "relation", None),
     )
 
 
@@ -563,6 +568,53 @@ def _execute_add_inner(conn, meta: WriteEntityMeta, payload: dict, actor: str, *
         if pred is None:
             continue
         group_preds.append((g, pred, refs))
+
+    # @Relation pair-direction probes (mirror repository.ts:2943-2981) — the
+    # conflict CTE matches the unordered-pair semantics of the derived index
+    # and splits the verdict by direction: same-direction probes report the
+    # duplicate claim (ERR04/05), reversed probes the circular reference
+    # (ERR11). The keys detail reports the STORED row's ends (t.* refs).
+    rel = getattr(meta, "relation", None)
+    if rel is not None:
+        q = chr(34)
+
+        def _rel_ref_single(prop_key):
+            col = meta.by_name(prop_key)
+            if col is None:
+                return None
+            ref = attempted.get(col.name)
+            if ref is None:
+                if getattr(col, "default_sql", None) is not None:
+                    lit = _constant_default_sql(col.default_sql)
+                    if lit is None:
+                        return None  # volatile default — unbindable, mirror-shaped
+                    ref = lit
+                else:
+                    ref = "NULL"
+            if not ref or ref == "NULL":
+                return None
+            return (col, ref)
+
+        rp = _rel_ref_single(rel["parent_field"])
+        rc = _rel_ref_single(rel["child_field"])
+        rt = _rel_ref_single(rel["type_field"]) if rel.get("type_field") is not None else None
+        if rp and rc and (rel.get("type_field") is None or rt):
+            pair_name = f"{meta.table}_pair_uq"
+            type_clause = f" AND t.{q}{rt[0].name}{q} IS NOT DISTINCT FROM {rt[1]}" if rt else ""
+            stored_refs = {}
+            for c in ([rp[0], rc[0]] + ([rt[0]] if rt else [])):
+                stored_refs[c.name] = f"t.{q}{c.name}{q}"
+            same_pred = (
+                f"t.{q}{rp[0].name}{q} IS NOT DISTINCT FROM {rp[1]} AND "
+                f"t.{q}{rc[0].name}{q} IS NOT DISTINCT FROM {rc[1]}{type_clause}"
+            )
+            rev_pred = (
+                f"t.{q}{rp[0].name}{q} IS NOT DISTINCT FROM {rc[1]} AND "
+                f"t.{q}{rc[0].name}{q} IS NOT DISTINCT FROM {rp[1]}{type_clause}"
+            )
+            group_preds.append(({"name": pair_name}, same_pred, stored_refs))
+            group_preds.append(({"name": f"{pair_name}_reversed"}, rev_pred, stored_refs))
+
     if not group_preds:
         sql = f"{insert_sql}\n  RETURNING {returning}"
         reporting = False
@@ -599,8 +651,12 @@ def _execute_add_inner(conn, meta: WriteEntityMeta, payload: dict, actor: str, *
             "),\n"
             "raised AS (\n"
             "  SELECT public.pg_raise(\n"
-            "    CASE WHEN c.c_deleted_at IS NULL THEN 'ERR04' ELSE 'ERR05' END,\n"
-            f"    'add: unique constraint violation on {meta.entity_class}',\n"
+            + (
+                f"    CASE WHEN c.c_constraint = '{meta.table}_pair_uq_reversed' THEN 'ERR11' WHEN c.c_deleted_at IS NULL THEN 'ERR04' ELSE 'ERR05' END,\n"
+                if getattr(meta, "relation", None) is not None
+                else "    CASE WHEN c.c_deleted_at IS NULL THEN 'ERR04' ELSE 'ERR05' END,\n"
+            )
+            + f"    'add: unique constraint violation on {meta.entity_class}',\n"
             "    jsonb_build_object(\n"
             f"      'entity', '{meta.entity_class}',\n"
             f"      'table', '{meta.schema}.{meta.table}',\n"
@@ -1547,6 +1603,55 @@ def execute_add_many(conn, meta: WriteEntityMeta, rows: list, actor: str, *, fle
             whens_c.append(f"WHEN {pred} THEN '{g['name']}'")
             keys_obj = ", ".join(f"'{cn}', {cr}::text" for cn, cr in refs.items())
             whens_k.append(f"WHEN {pred} THEN jsonb_build_object({keys_obj})")
+
+        # @Relation pair-direction probes (mirror repository.ts:3063-3096) —
+        # same unordered-pair semantics as the single plane, attempted values
+        # riding the temp table. Reversed surfaces as `<pair>_reversed` →
+        # ERR11 (per-row code + top raise).
+        rel = getattr(meta, "relation", None)
+        if rel is not None:
+            def _rel_ref_bulk(prop_key):
+                col = meta.by_name(prop_key)
+                if col is None:
+                    return None
+                if col.name in base_keys:
+                    return (col, f"tmp.{q_}{col.name}{q_}")
+                if getattr(col, "default_sql", None) is not None:
+                    lit = _constant_default_sql(col.default_sql)
+                    if lit is None:
+                        return None  # volatile default — unbindable, mirror-shaped
+                    ref = lit
+                else:
+                    ref = "NULL"
+                if not ref or ref == "NULL":
+                    return None
+                return (col, ref)
+
+            rp = _rel_ref_bulk(rel["parent_field"])
+            rc = _rel_ref_bulk(rel["child_field"])
+            rt = _rel_ref_bulk(rel["type_field"]) if rel.get("type_field") is not None else None
+            if rp and rc and (rel.get("type_field") is None or rt):
+                pair_name = f"{meta.table}_pair_uq"
+                type_clause = f" AND t.{q_}{rt[0].name}{q_} IS NOT DISTINCT FROM {rt[1]}" if rt else ""
+                stored_refs = {}
+                for c in ([rp[0], rc[0]] + ([rt[0]] if rt else [])):
+                    stored_refs[c.name] = f"t.{q_}{c.name}{q_}"
+                keys_obj = ", ".join(f"'{cn}', {cr}::text" for cn, cr in stored_refs.items())
+                same_pred = (
+                    f"t.{q_}{rp[0].name}{q_} IS NOT DISTINCT FROM {rp[1]} AND "
+                    f"t.{q_}{rc[0].name}{q_} IS NOT DISTINCT FROM {rc[1]}{type_clause}"
+                )
+                rev_pred = (
+                    f"t.{q_}{rp[0].name}{q_} IS NOT DISTINCT FROM {rc[1]} AND "
+                    f"t.{q_}{rc[0].name}{q_} IS NOT DISTINCT FROM {rp[1]}{type_clause}"
+                )
+                preds.append(f"({same_pred})")
+                whens_c.append(f"WHEN {same_pred} THEN '{pair_name}'")
+                whens_k.append(f"WHEN {same_pred} THEN jsonb_build_object({keys_obj})")
+                preds.append(f"({rev_pred})")
+                whens_c.append(f"WHEN {rev_pred} THEN '{pair_name}_reversed'")
+                whens_k.append(f"WHEN {rev_pred} THEN jsonb_build_object({keys_obj})")
+
         if preds:
             join_or = "\n        OR ".join(preds)
             constraint_case = " ".join(whens_c)
@@ -1554,6 +1659,16 @@ def execute_add_many(conn, meta: WriteEntityMeta, rows: list, actor: str, *, fle
             deleted_sel = 't."deleted_at"' if meta.col("deleted_at") is not None else "NULL"
             uuid_sel = 't."uuid"' if uuid_col is not None else "NULL"
             tmp_uuid_sel = f'tmp.{q_}uuid{q_}' if uuid_col is not None and "uuid" in all_keys else "NULL"
+            raise_case = (
+                "CASE WHEN agg.any_rev THEN 'ERR11' WHEN agg.all_del THEN 'ERR05' ELSE 'ERR04' END"
+                if getattr(meta, "relation", None) is not None
+                else "CASE WHEN agg.all_del THEN 'ERR05' ELSE 'ERR04' END"
+            )
+            case_expr = (
+                f"CASE WHEN c_constraint = '{meta.table}_pair_uq_reversed' THEN 'ERR11' WHEN c_deleted_at IS NULL THEN 'ERR04' ELSE 'ERR05' END"
+                if getattr(meta, "relation", None) is not None
+                else "CASE WHEN c_deleted_at IS NOT NULL THEN 'ERR05' ELSE 'ERR04' END"
+            )
             conflict_sql = f"""WITH conf AS (
   SELECT {uuid_sel} AS c_uuid, {tmp_uuid_sel} AS c_input_uuid,
          {deleted_sel} AS c_deleted_at,
@@ -1562,19 +1677,19 @@ def execute_add_many(conn, meta: WriteEntityMeta, rows: list, actor: str, *, fle
   FROM "{tmp_name}" tmp
   JOIN {table} t ON {join_or}
 ),
-agg AS (SELECT count(*) AS n, bool_and(c_deleted_at IS NOT NULL) AS all_del FROM conf),
+agg AS (SELECT count(*) AS n, bool_and(c_deleted_at IS NOT NULL) AS all_del{f", bool_or(c_constraint = '{meta.table}_pair_uq_reversed') AS any_rev" if getattr(meta, "relation", None) is not None else ""} FROM conf),
 det AS (
   SELECT coalesce(jsonb_agg(to_jsonb(x)), '[]'::jsonb) AS rows
   FROM (
     SELECT c_uuid AS uuid, c_input_uuid AS input_uuid,
-           CASE WHEN c_deleted_at IS NOT NULL THEN 'ERR05' ELSE 'ERR04' END AS code,
+           {case_expr} AS code,
            (c_deleted_at IS NOT NULL) AS deleted, c_constraint AS "constraint",
            c_keys AS keys
     FROM conf LIMIT 10
   ) x
 )
 SELECT public.pg_raise(
-  CASE WHEN agg.all_del THEN 'ERR05' ELSE 'ERR04' END,
+  {raise_case},
   'addMany: unique constraint violation on {meta.entity_class}',
   jsonb_build_object(
     'entity', '{meta.entity_class}',

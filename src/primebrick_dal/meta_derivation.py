@@ -192,6 +192,7 @@ class _EntitySpec:
         self.partition_child_of = None
         self.audit_trail = False
         self.events = _UNSET             # absent, or False, or {"except": [...]}
+        self.relation = None             # absent, or the RelationFacet dict
         self.fk_targets: dict = {}       # cache key → synthesized target spec
         self.parent_entity = None        # synthesized partition parent spec
 
@@ -478,6 +479,8 @@ def materialize_decl(doc: dict) -> _EntitySpec:
 
     if "events" in doc:
         spec.events = doc["events"]
+    if "relation" in doc:
+        spec.relation = doc["relation"]
 
     return spec
 
@@ -1023,6 +1026,43 @@ def derive_persistence_meta(spec: _EntitySpec, table_schema: str = None) -> dict
                 idx["with"] = ispec["with"]
             spec_indexes.append(idx)
         indexes = (indexes or []) + spec_indexes
+
+    # ── @Relation derived pair-unique index (mirror entity-decorators.ts:2192-2227) ──
+    # The unordered-pair constraint is DERIVED from the facet — never authored:
+    # UNIQUE(LEAST(p,c), GREATEST(p,c), type?) rejects both the exact duplicate
+    # and the direction-reversed duplicate atomically in ONE index (a reversed
+    # insert is a circular reference, not a second edge — and no check-insert
+    # race exists because the guarantee lives in the index itself, not in
+    # application code). Facet fields must resolve to columns carrying @Ref —
+    # relation ends and the type vocabulary are entity references by definition.
+    relation = getattr(spec, "relation", None)
+    if relation is not None:
+        def _ref_sql_for(prop_key, role):
+            reg = col_map.get(prop_key)
+            if reg is None or reg.get("refEntity") is None:
+                raise TypeError(
+                    f'{entity_class_name}: @Relation {role} "{prop_key}" must be a column carrying @Ref — '
+                    "relation ends and the type vocabulary are entity references by definition"
+                )
+            return reg["sqlName"]
+
+        p_sql = _ref_sql_for(relation["parent_field"], "parent_field")
+        c_sql = _ref_sql_for(relation["child_field"], "child_field")
+        if p_sql == c_sql:
+            raise TypeError(
+                f'{entity_class_name}: @Relation parent_field and child_field resolve to the same column "{p_sql}" — '
+                "an edge needs two distinct ends"
+            )
+        pair_index = {
+            "name": f"{table_name}_pair_uq",
+            "expressions": [f"LEAST({p_sql}, {c_sql})", f"GREATEST({p_sql}, {c_sql})"],
+            "columns": [_ref_sql_for(relation["type_field"], "type_field")] if relation.get("type_field") is not None else [],
+            "using": "btree",
+            "isUnique": True,
+        }
+        if indexes is None:
+            indexes = []
+        indexes.append(pair_index)
 
     # ── @ForeignKey resolution ──
     foreign_keys = []

@@ -38,6 +38,25 @@ from primebrick_dal.executor import (  # noqa: E402
 
 EVENT_SCHEMA_VERSION = 3
 
+# The closed write-action vocabulary — mirror of EntityWriteAction
+# (events.ts:35-46): single writes, bulk verbs, purge/duplicate. Validation
+# of authored opt-out configs measures against this set, never a free string.
+ENTITY_WRITE_ACTIONS = (
+    "create", "update", "delete", "restore", "purge", "duplicate",
+    "bulk_create", "bulk_update", "bulk_delete", "bulk_restore", "bulk_purge",
+)
+
+
+def events_enabled(cfg, action) -> bool:
+    """Mirror of entityEventsEnabled (events.ts:185-191): absent config means
+    emitting (the default by design); False silences the entity entirely;
+    {"except": [...]} silences only the listed write actions."""
+    if cfg is False:
+        return False
+    if not cfg:
+        return True
+    return action not in (cfg.get("except") or [])
+
 
 def _utc_now_iso() -> str:
     """ISO-8601 with Z and millisecond precision — the envelope stamp shape."""
