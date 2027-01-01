@@ -1386,6 +1386,14 @@ class EntityService:
         NEVER crosses into the write outcome."""
         if getattr(self._write_meta, "audit_trail", False):
             return
+        # ── events opt-out gate (W1 authoring-verbs-closure) — mirror of the
+        # reference entityEventsEnabled consultation: the entity-level
+        # declaration decides BEFORE any draft construction; False silences
+        # the entity entirely, {"except": [...]} silences the listed actions.
+        from .entity_events import events_enabled
+
+        if not events_enabled(getattr(self.entity, "events", None), action):
+            return
         if self._event_buffer is None and self._event_port is None:
             return
         draft = build_draft(

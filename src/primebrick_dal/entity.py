@@ -167,6 +167,11 @@ class EntityDecl:
     # composite groups. Empty/None = every group runs the default contract
     # (NULLS DISTINCT, aliveOnly=deletable on the DDL side).
     unique_indexes: object = None
+    # `@Entity({events})` mirror (W1 authoring-verbs-closure) — the emission
+    # opt-out declaration: False silences every write event, {"except": [...]}
+    # silences the listed actions only; None = absent = emitting (the default
+    # by design — entityEventsEnabled events.ts:185-191).
+    events: object = None
 
     @property
     def key_column(self) -> Column:

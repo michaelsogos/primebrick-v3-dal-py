@@ -48,7 +48,7 @@ from .entity import (
     Column,
     EntityDecl,
 )
-from .meta_derivation import derive_persistence_meta, materialize_decl as _machine_materialize  # noqa: F401
+from .meta_derivation import _UNSET, derive_persistence_meta, materialize_decl as _machine_materialize  # noqa: F401
 
 # ─── annotation → pg base type — exact mirror of entity-ts-to-pg.ts ─────────
 
@@ -416,10 +416,49 @@ class Clonable(EntityBase):
     cloned_by: str | None = ColumnSpec(pg_type="text", nullable=True, clone="cloned_by", ref_entity="user_profile")
 
 
-def public_entity(table: str | None = None):
+def public_entity(table: str | None = None, *, events=None):
     """`@public_entity("shared_dict")` — declares the entity on the cross-service
-    `public` schema, mirror of TS `@PublicEntity`."""
-    return entity(table, schema="public")
+    `public` schema, mirror of TS `@PublicEntity` — which accepts the same
+    events options as `@Entity` (entity-decorators.ts:613-620)."""
+    return entity(table, schema="public", events=events)
+
+
+# ─── events opt-out validation (W1 authoring-verbs-closure) ────────────────
+
+
+def _validate_events_decl(table_label: str, events) -> None:
+    """Eager validation of the `@entity(events=...)` opt-out — the file's own
+    doctrine (write_mode precedent): a malformed config is a boot error at
+    class-definition time, never a runtime surprise mid-write. Mirror of the
+    TS EntityEventsConfig shape (events.ts:123): False, or {"except": [...]}
+    over the closed EntityWriteAction vocabulary."""
+    if events is None or events is False:
+        return
+    from .entity_events import ENTITY_WRITE_ACTIONS
+
+    where = f'@entity("{table_label}") events'
+    if not isinstance(events, dict):
+        raise TypeError(
+            f"{where} must be False or a dict of shape {{'except': [...]}} — "
+            f"got {events!r}; emission is on by design, the opt-out is declared, never implied"
+        )
+    unknown_keys = set(events) - {"except"}
+    if unknown_keys:
+        raise TypeError(
+            f"{where} carries unknown keys {sorted(unknown_keys)} — "
+            'the only legal key is "except" (events.ts EntityEventsConfig)'
+        )
+    except_list = events.get("except")
+    if except_list is None:
+        return
+    if not isinstance(except_list, (list, tuple)):
+        raise TypeError(f'{where}["except"] must be a list of write actions — got {except_list!r}')
+    for action in except_list:
+        if action not in ENTITY_WRITE_ACTIONS:
+            raise TypeError(
+                f'{where}["except"] carries "{action}" — outside the closed write-action '
+                f"vocabulary {'/'.join(ENTITY_WRITE_ACTIONS)}"
+            )
 
 
 # ─── the @entity derivation ─────────────────────────────────────────────────
@@ -454,7 +493,7 @@ def _collect_annotations(cls) -> dict:
     return {name: collected[name] for name in order}
 
 
-def derive_entity_decl(cls, table: str | None, schema: str | None, unique_indexes: list | None = None) -> EntityDecl:
+def derive_entity_decl(cls, table: str | None, schema: str | None, unique_indexes: list | None = None, events=None) -> EntityDecl:
     """The derivation — runs at class-definition time inside @entity. Every
     annotated field is a column by convention (the TS undecorated-prop rule);
     a ColumnSpec overrides/extends the annotation facts."""
@@ -627,7 +666,7 @@ def derive_entity_decl(cls, table: str | None, schema: str | None, unique_indexe
     spec.index_specs = {}
     spec.partition_child_of = None
     spec.audit_trail = getattr(cls, "__audit_trail_pin__", False)
-    spec.events = None
+    spec.events = events if events is not None else _UNSET
     cols_by_prop = {}
     for name, (annotation, fspec) in fields.items():
         if fspec is not None and fspec.exclude:
@@ -684,10 +723,11 @@ def derive_entity_decl(cls, table: str | None, schema: str | None, unique_indexe
         audit_trail=getattr(cls, "__audit_trail_pin__", False),
         calculated=calculated,
         unique_indexes={u["name"]: {k: v for k, v in u.items() if k != "name"} for u in unique_indexes} if unique_indexes else None,
+        events=events,
     )
 
 
-def entity(table: str | None = None, *, schema: str | None = None, audit_trail: bool = False, unique_indexes: list | None = None):
+def entity(table: str | None = None, *, schema: str | None = None, audit_trail: bool = False, unique_indexes: list | None = None, events=None):
     """`@entity("customer", schema="crm")` — the class decorator. Derives the
     canonical EntityDecl at class-definition time and pins it on the class:
     `CustomerEntity.__entity_decl__` — one class feeding every consumer,
@@ -696,6 +736,8 @@ def entity(table: str | None = None, *, schema: str | None = None, audit_trail: 
     `unique_indexes` is the @UniqueIndex class-level mirror (W-UQCOMP.1):
     [{"name": ..., "nulls_not_distinct": bool?, "where": str?, "alive_only": bool?}]
     — the nulls/partial semantics of named composite groups."""
+
+    _validate_events_decl(table or "?", events)
 
     if unique_indexes is not None:
         if not isinstance(unique_indexes, list):
@@ -706,7 +748,7 @@ def entity(table: str | None = None, *, schema: str | None = None, audit_trail: 
 
     def wrap(cls):
         cls.__audit_trail_pin__ = audit_trail
-        cls.__entity_decl__ = derive_entity_decl(cls, table, schema, unique_indexes)
+        cls.__entity_decl__ = derive_entity_decl(cls, table, schema, unique_indexes, events)
         return cls
 
     return wrap

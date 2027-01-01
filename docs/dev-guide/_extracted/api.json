@@ -64,14 +64,14 @@
         {
           "name": "derive_entity_decl",
           "kind": "function",
-          "signature": "(cls, table: 'str | None', schema: 'str | None', unique_indexes: 'list | None' = None) -> 'EntityDecl'",
+          "signature": "(cls, table: 'str | None', schema: 'str | None', unique_indexes: 'list | None' = None, events=None) -> 'EntityDecl'",
           "docstring": "The derivation — runs at class-definition time inside @entity. Every\nannotated field is a column by convention (the TS undecorated-prop rule);\na ColumnSpec overrides/extends the annotation facts.",
           "members": []
         },
         {
           "name": "entity",
           "kind": "function",
-          "signature": "(table: 'str | None' = None, *, schema: 'str | None' = None, audit_trail: 'bool' = False, unique_indexes: 'list | None' = None)",
+          "signature": "(table: 'str | None' = None, *, schema: 'str | None' = None, audit_trail: 'bool' = False, unique_indexes: 'list | None' = None, events=None)",
           "docstring": "`@entity(\"customer\", schema=\"crm\")` — the class decorator. Derives the\ncanonical EntityDecl at class-definition time and pins it on the class:\n`CustomerEntity.__entity_decl__` — one class feeding every consumer,\nexactly like the TS reference decorator chain. `audit_trail=True` is the\nopt-in `@AuditTrail()` mirror: the entity HAS a `<table>_audit` trail.\n`unique_indexes` is the @UniqueIndex class-level mirror (W-UQCOMP.1):\n[{\"name\": ..., \"nulls_not_distinct\": bool?, \"where\": str?, \"alive_only\": bool?}]\n— the nulls/partial semantics of named composite groups.",
           "members": []
         },
@@ -99,8 +99,8 @@
         {
           "name": "public_entity",
           "kind": "function",
-          "signature": "(table: 'str | None' = None)",
-          "docstring": "`@public_entity(\"shared_dict\")` — declares the entity on the cross-service\n`public` schema, mirror of TS `@PublicEntity`.",
+          "signature": "(table: 'str | None' = None, *, events=None)",
+          "docstring": "`@public_entity(\"shared_dict\")` — declares the entity on the cross-service\n`public` schema, mirror of TS `@PublicEntity` — which accepts the same\nevents options as `@Entity` (entity-decorators.ts:613-620).",
           "members": []
         }
       ]
@@ -183,7 +183,7 @@
         {
           "name": "EntityDecl",
           "kind": "class",
-          "signature": "(entity_class: 'str', table: 'str', schema: 'str', columns: 'tuple', domain_columns: 'tuple', audit_trail: 'bool' = False, calculated: 'object' = None, reason_vocabulary_of: 'object' = None, unique_indexes: 'object' = None) -> None",
+          "signature": "(entity_class: 'str', table: 'str', schema: 'str', columns: 'tuple', domain_columns: 'tuple', audit_trail: 'bool' = False, calculated: 'object' = None, reason_vocabulary_of: 'object' = None, unique_indexes: 'object' = None, events: 'object' = None) -> None",
           "docstring": "The generator-facing entity declaration. `columns` is the canonical\nordered inventory; `domain_columns` the declaration-order writable fields\n(name, note, enabled for the conformance entity).",
           "members": [
             {
@@ -282,6 +282,13 @@
           "kind": "function",
           "signature": "(before: 'dict', after: 'dict') -> 'dict'",
           "docstring": "Exactly the fields whose values differ, `{old, new}` — audit-stamp\nfields included when they changed (they always do on a write).",
+          "members": []
+        },
+        {
+          "name": "events_enabled",
+          "kind": "function",
+          "signature": "(cfg, action) -> 'bool'",
+          "docstring": "Mirror of entityEventsEnabled (events.ts:185-191): absent config means\nemitting (the default by design); False silences the entity entirely;\n{\"except\": [...]} silences only the listed write actions.",
           "members": []
         }
       ]
