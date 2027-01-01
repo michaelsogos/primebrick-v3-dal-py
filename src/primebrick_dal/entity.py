@@ -61,6 +61,11 @@ class Column:
     clone: object = False           # @CloneField discriminant — cloned_from/cloned_at/cloned_by
     reason_of: Optional[str] = None  # @ReasonOf — this column carries the transition reason OF the named source field
     unique_group: object = None     # composite @Unique("name", order) membership — tuple (name, order); bare unique=True stays the auto single-column group
+    # @ForeignKey mirror (W4 authoring-verbs-closure) — the normalized spec dict
+    # {table, column?, on_delete?, on_update?, name?, target_partitioned?,
+    # target_no_key?}: the physical REFERENCES declaration feeding the
+    # derivation machine (never the logical @Ref — separate concerns).
+    foreign_key: object = None
     # write lifecycle (W-WMODE.1) — mirror of the reference @Column writeMode
     # closed vocabulary: "once" (until-set — writable while empty, frozen the
     # moment it holds a value) / "only" (write-never-read — physically written,

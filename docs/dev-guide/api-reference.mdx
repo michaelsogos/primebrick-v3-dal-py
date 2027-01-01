@@ -23,7 +23,7 @@ Adds created_at/created_by/updated_at/updated_by/version — mirror of the TS `A
 
 Adds the immutable clone-audit triple — cloned_from (self-ref to the source record), cloned_at (clone instant), cloned_by (clone actor, user_profile ref). Mirror of the TS `Clonable(EntityBase)` mixin.
 
-### `ColumnSpec(*, pg_type: str | None = None, length: int | None = None, precision: int | None = None, scale: int | None = None, nullable: bool | None = None, unique: bool | tuple = False, key: bool = False, default_sql: str | None = None, identity: bool = False, sql_name: str | None = None, ref_entity: str | None = None, audit: str | None = None, deletable: str | None = None, sequence: dict | None = None, iana_of: str | None = None, write_once: bool = False, write_mode: str | None = None, js_type: str | None = None, calculated: str | None = None, exclude: bool = False, field_secured: bool = False, secured_hot: bool = False, personal_data: bool = False, clone: str | None = None, reason_of: str | None = None)`
+### `ColumnSpec(*, pg_type: str | None = None, length: int | None = None, precision: int | None = None, scale: int | None = None, nullable: bool | None = None, unique: bool | tuple = False, key: bool = False, default_sql: str | None = None, identity: bool = False, sql_name: str | None = None, ref_entity: str | None = None, audit: str | None = None, deletable: str | None = None, sequence: dict | None = None, iana_of: str | None = None, write_once: bool = False, write_mode: str | None = None, js_type: str | None = None, calculated: str | None = None, exclude: bool = False, field_secured: bool = False, secured_hot: bool = False, personal_data: bool = False, clone: str | None = None, reason_of: str | None = None, foreign_key=None)`
 
 The marker object `column()`/`key()` place on the class body. Declaration order is capture-order — python executes the class body top to bottom.
 
@@ -60,7 +60,7 @@ Display-template → SQL renderer for join display projections — byte-faithful
 
 entity.py — entity declaration model (python port of the dal-pg semantics).
 
-### `Column(name: str, pg_type: str = 'text', key: bool = False, unique: bool = False, nullable: bool = True, audit: object = False, deletable: object = False, length: Optional[int] = None, default_sql: Optional[str] = None, identity: bool = False, ref_entity: Optional[str] = None, sequence: object = None, iana_of: Optional[str] = None, write_once: bool = False, js_type: Optional[str] = None, field_secured: bool = False, secured_hot: bool = False, personal_data: bool = False, clone: object = False, reason_of: Optional[str] = None, unique_group: object = None, write_mode: Optional[str] = None) -> None`
+### `Column(name: str, pg_type: str = 'text', key: bool = False, unique: bool = False, nullable: bool = True, audit: object = False, deletable: object = False, length: Optional[int] = None, default_sql: Optional[str] = None, identity: bool = False, ref_entity: Optional[str] = None, sequence: object = None, iana_of: Optional[str] = None, write_once: bool = False, js_type: Optional[str] = None, field_secured: bool = False, secured_hot: bool = False, personal_data: bool = False, clone: object = False, reason_of: Optional[str] = None, unique_group: object = None, foreign_key: object = None, write_mode: Optional[str] = None) -> None`
 
 | Member | Signature | Description |
 |--------|-----------|-------------|

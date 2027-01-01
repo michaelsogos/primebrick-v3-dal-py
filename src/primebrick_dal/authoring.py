@@ -165,6 +165,7 @@ class ColumnSpec:
         personal_data: bool = False,
         clone: str | None = None,
         reason_of: str | None = None,
+        foreign_key=None,
     ):
         self.pg_type = pg_type
         self.length = length
@@ -219,6 +220,46 @@ class ColumnSpec:
         self.secured_hot = secured_hot
         self.personal_data = personal_data
         self.clone = clone
+        # @ForeignKey mirror (W4 authoring-verbs-closure) — the physical
+        # REFERENCES declaration: string form names the target table in the
+        # entity's own schema; the dict form carries the edge shapes the
+        # wire machine measures plus the TS opts (column/on_delete/on_update/
+        # name — snake authoring keys, camel machine keys downstream).
+        # Eager validation is the file doctrine — malformed shapes refuse at
+        # class-definition time, never drift downstream.
+        self.foreign_key = None
+        if foreign_key is not None:
+            if isinstance(foreign_key, str):
+                if not foreign_key:
+                    raise TypeError("foreign_key table name must be non-empty — the REFERENCES target is declared, never implied")
+                self.foreign_key = {"table": foreign_key}
+            elif isinstance(foreign_key, dict):
+                fk_actions = {"restrict", "cascade", "set_null", "set_default", "no_action"}
+                unknown = set(foreign_key) - {"table", "column", "on_delete", "on_update", "name", "target_partitioned", "target_no_key"}
+                if unknown:
+                    raise TypeError(
+                        f"foreign_key carries unknown key(s) {sorted(unknown)} — "
+                        "the legal keys are table, column, on_delete, on_update, name, target_partitioned, target_no_key"
+                    )
+                if not isinstance(foreign_key.get("table"), str) or not foreign_key["table"]:
+                    raise TypeError('foreign_key requires a non-empty "table" — the REFERENCES target table in the entity schema')
+                for action_key in ("on_delete", "on_update"):
+                    if foreign_key.get(action_key) is not None and foreign_key[action_key] not in fk_actions:
+                        raise TypeError(
+                            f'foreign_key {action_key} "{foreign_key[action_key]}" is outside the closed vocabulary — '
+                            "one of restrict, cascade, set_null, set_default, no_action (ForeignKeyAction entity-decorators.ts:129)"
+                        )
+                for str_key in ("column", "name"):
+                    if foreign_key.get(str_key) is not None and (not isinstance(foreign_key[str_key], str) or not foreign_key[str_key]):
+                        raise TypeError(f'foreign_key "{str_key}" must be a non-empty string when present')
+                for bool_key in ("target_partitioned", "target_no_key"):
+                    if foreign_key.get(bool_key) is not None and not isinstance(foreign_key[bool_key], bool):
+                        raise TypeError(f'foreign_key "{bool_key}" must be a boolean when present')
+                self.foreign_key = dict(foreign_key)
+            else:
+                raise TypeError(
+                    f"foreign_key must be a target table name string or a spec dict — got {foreign_key!r}"
+                )
         self.capture_order = next(ColumnSpec._order_counter)
 
 
@@ -596,6 +637,7 @@ def derive_entity_decl(cls, table: str | None, schema: str | None, unique_indexe
             secured_hot=spec.secured_hot,
             personal_data=spec.personal_data,
             clone=spec.clone or False,
+            foreign_key=spec.foreign_key,
         )
 
     calculated: dict = {}
@@ -662,6 +704,28 @@ def derive_entity_decl(cls, table: str | None, schema: str | None, unique_indexe
             reg["deletableType"] = col.deletable_type.upper()
         if col.ref_entity is not None:
             reg["refEntity"] = col.ref_entity
+        fkspec = col.foreign_key
+        if fkspec is not None:
+            # mirror of the doc-driven consumption (meta_derivation.py:436-444):
+            # the target is the synthesized same-schema spec; opts cross with
+            # the machine's camel keys (the TS reference vocabulary).
+            from .meta_derivation import _materialize_fk_target
+            tgt = _materialize_fk_target(
+                fkspec["table"],
+                schema or "public",
+                partitioned=bool(fkspec.get("target_partitioned")),
+                no_key=bool(fkspec.get("target_no_key")),
+            )
+            opts = {}
+            if fkspec.get("column") is not None:
+                opts["column"] = fkspec["column"]
+            if fkspec.get("on_delete") is not None:
+                opts["onDelete"] = fkspec["on_delete"]
+            if fkspec.get("on_update") is not None:
+                opts["onUpdate"] = fkspec["on_update"]
+            if fkspec.get("name") is not None:
+                opts["name"] = fkspec["name"]
+            reg["foreignKey"] = {"target": tgt, "opts": opts}
         if col.sequence is not None:
             seq = dict(col.sequence)
             reg["seqBound"] = seq
