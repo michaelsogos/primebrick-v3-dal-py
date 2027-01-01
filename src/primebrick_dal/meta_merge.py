@@ -266,6 +266,53 @@ def with_column_constraints(meta, entity):
                 f'withColumnConstraints[{cls}]: column "{col["key"]}" restates derived prop(s) {", ".join(restated)} — '
                 "the entity class is the source; remove the authored value(s)"
             )
+        # depends_on — ONE declared edge to a PHYSICAL sibling column (the pivot
+        # is a stored value on the same record). Pure validation + verbatim
+        # pass-through — byte-exact mirror of column-constraints.ts:545-600:
+        # interactive facets require a SERVED pivot; prop-reading facets
+        # require the pivot declared type:"ref" with ref.entity.
+        dep = col.get("depends_on")
+        if dep is not None:
+            if dep.get("field") not in phys_by_key:
+                raise Error(
+                    f'withColumnConstraints[{cls}]: column "{col["key"]}" depends_on.field "{dep.get("field")}" must name a physical column on the entity class — '
+                    "the pivot is a stored sibling value on the same record"
+                )
+            disabled_when_prop = (dep.get("disabled_when") or {}).get("prop") if isinstance(dep.get("disabled_when"), dict) else None
+            if dep.get("field") in hidden_keys and (
+                dep.get("filter_field") is not None
+                or dep.get("control_prop") is not None
+                or disabled_when_prop is not None
+            ):
+                raise Error(
+                    f'withColumnConstraints[{cls}]: column "{col["key"]}" depends_on.field "{dep.get("field")}" names a hidden column — '
+                    "interactive facets (filter_field / control_prop / disabled_when.prop) require a served pivot; only record-reading gates (set/equals/not/values) may use one"
+                )
+            if (
+                dep.get("filter_field") is not None
+                and col.get("type") != "ref"
+                and not isinstance(col.get("options_source"), dict)
+            ):
+                raise Error(
+                    f'withColumnConstraints[{cls}]: column "{col["key"]}" declares depends_on.filter_field on type "{col.get("type")}" — '
+                    'filter_field scopes the options of a type:"ref" column (server-side /list filter) or of an entity-backed options_source column (client-side dictionary scoping) — meaningless elsewhere'
+                )
+            if dep.get("control_prop") is not None and col.get("type") == "ref":
+                raise Error(
+                    f'withColumnConstraints[{cls}]: column "{col["key"]}" declares depends_on.control_prop on a type:"ref" column — '
+                    "a ref column's control is structurally entity_ref; a data-driven format is meaningless here"
+                )
+            if dep.get("control_prop") is not None or disabled_when_prop is not None:
+                pivot_col = next(
+                    (c for c in meta.get("columns", []) if c["key"] == dep.get("field") and not c.get("hidden")),
+                    None,
+                )
+                if pivot_col is None or pivot_col.get("type") != "ref" or not (pivot_col.get("ref") or {}).get("entity"):
+                    raise Error(
+                        f'withColumnConstraints[{cls}]: column "{col["key"]}" depends_on reads a prop of the pivot row (control_prop/disabled_when.prop) — '
+                        f'pivot "{dep.get("field")}" must be declared type:"ref" with ref.entity (the row is fetched from its options delegate)'
+                    )
+
         # @SequenceField — the binding is a class fact like ref/type:
         # format:"sequence" and seq.uuid/seq.name are DERIVED (the entity owns
         # them). The surface-config half (seq.modes/default_mode/allow_create)
@@ -490,10 +537,57 @@ def with_column_constraints(meta, entity):
         fixed["default_visible"] = False
         columns[uid_idx] = fixed
 
+    # ── relation entities — directed edges have no single-column identity
+    # (column-constraints.ts:1214-1262 byte-exact port): no display_field,
+    # no display_name, ends served + immutable-injected, no pinned column —
+    # and EXEMPT from the pinned-identity requirement below.
+    relation = getattr(persistence, "relation", None)
+    if relation is not None:
+        if meta.get("display_field") is not None:
+            raise Error(
+                f"withColumnConstraints[{cls}]: relation entities never declare display_field — "
+                "a directed parent→child edge has no single-column identity; the display is viewpoint-dependent (relation facet)"
+            )
+        if meta.get("display_name") is not None:
+            raise Error(
+                f"withColumnConstraints[{cls}]: relation entities never declare display_name — "
+                "a static template would fork the viewpoint-dependent display contract owned by the relation facet"
+            )
+        role_keys = [
+            ("parent_field", relation["parent_field"]),
+            ("child_field", relation["child_field"]),
+        ]
+        if relation.get("type_field") is not None:
+            role_keys.append(("type_field", relation["type_field"]))
+        for role, key in role_keys:
+            idx = next((i for i, c in enumerate(columns) if c["key"] == key), -1)
+            if idx == -1:
+                raise Error(
+                    f'withColumnConstraints[{cls}]: @Relation {role} "{key}" is not a served column — '
+                    "relation facet fields must resolve to served columns (never hidden:true, never absent)"
+                )
+            if role != "type_field":
+                c = columns[idx]
+                if c.get("immutable") is not None and c.get("immutable") is not True:
+                    authored = "true" if c["immutable"] is True else "false" if c["immutable"] is False else str(c["immutable"])
+                    raise Error(
+                        f'withColumnConstraints[{cls}]: @Relation end column "{key}" authors immutable:{authored} — '
+                        "the facet owns end mutability (ends are create-set, frozen afterwards)"
+                    )
+                updated = dict(c)
+                updated["immutable"] = True
+                columns[idx] = updated
+        pinned = next((c for c in columns if c.get("sticky") is True and c.get("hideable") is False), None)
+        if pinned is not None:
+            raise Error(
+                f"withColumnConstraints[{cls}]: relation entities carry no pinned column — "
+                f"\"{pinned['key']}\" authors sticky:true + hideable:false; the edge's identity is composite and viewpoint-dependent"
+            )
+
     # pinned identity column — declared, or derived from display_field
     has_pin = any(c.get("sticky") is True and c.get("hideable") is False for c in columns)
     display_field = meta.get("display_field")
-    if not has_pin:
+    if not has_pin and relation is None:
         df_idx = next((i for i, c in enumerate(columns) if display_field is not None and c["key"] == display_field), -1)
         if df_idx == -1:
             if display_field is None:

@@ -294,6 +294,11 @@ class EntityService:
                  display=None, cache_integration=None, _write_lock=None, _event_buffer=None):
         self.conn = conn
         self.entity = entity
+        # `@Relation` facet wiring (W3 authoring-verbs-closure) — mirror of the
+        # reference domain-service construction (getRelationFacet class-meta
+        # read): the router serves it as meta.relation and nav excludes edge
+        # entities from the menu. None for every ordinary entity.
+        self.relation_facet = getattr(entity, "relation", None)
         self.meta = meta or {}
         self.actor = actor
         # ── ref-display registration (W-REFJOIN — mirror of entity-service.ts:793
@@ -1385,6 +1390,14 @@ class EntityService:
         outside, the port is invoked fire-and-forget — an emission failure
         NEVER crosses into the write outcome."""
         if getattr(self._write_meta, "audit_trail", False):
+            return
+        # ── events opt-out gate (W1 authoring-verbs-closure) — mirror of the
+        # reference entityEventsEnabled consultation: the entity-level
+        # declaration decides BEFORE any draft construction; False silences
+        # the entity entirely, {"except": [...]} silences the listed actions.
+        from .entity_events import events_enabled
+
+        if not events_enabled(getattr(self.entity, "events", None), action):
             return
         if self._event_buffer is None and self._event_port is None:
             return

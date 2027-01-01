@@ -23,7 +23,7 @@ Adds created_at/created_by/updated_at/updated_by/version — mirror of the TS `A
 
 Adds the immutable clone-audit triple — cloned_from (self-ref to the source record), cloned_at (clone instant), cloned_by (clone actor, user_profile ref). Mirror of the TS `Clonable(EntityBase)` mixin.
 
-### `ColumnSpec(*, pg_type: str | None = None, length: int | None = None, precision: int | None = None, scale: int | None = None, nullable: bool | None = None, unique: bool | tuple = False, key: bool = False, default_sql: str | None = None, identity: bool = False, sql_name: str | None = None, ref_entity: str | None = None, audit: str | None = None, deletable: str | None = None, sequence: dict | None = None, iana_of: str | None = None, write_once: bool = False, write_mode: str | None = None, js_type: str | None = None, calculated: str | None = None, exclude: bool = False, field_secured: bool = False, secured_hot: bool = False, personal_data: bool = False, clone: str | None = None, reason_of: str | None = None)`
+### `ColumnSpec(*, pg_type: str | None = None, length: int | None = None, precision: int | None = None, scale: int | None = None, nullable: bool | None = None, unique: bool | tuple = False, key: bool = False, default_sql: str | None = None, identity: bool = False, sql_name: str | None = None, ref_entity: str | None = None, audit: str | None = None, deletable: str | None = None, sequence: dict | None = None, iana_of: str | None = None, write_once: bool = False, write_mode: str | None = None, js_type: str | None = None, calculated: str | None = None, exclude: bool = False, field_secured: bool = False, secured_hot: bool = False, personal_data: bool = False, clone: str | None = None, reason_of: str | None = None, foreign_key=None)`
 
 The marker object `column()`/`key()` place on the class body. Declaration order is capture-order — python executes the class body top to bottom.
 
@@ -39,12 +39,12 @@ Composition root — empty on purpose, mirror of the TS EntityBase. `class Custo
 |----------|-----------|-------------|
 | `canonical_pg_type` | `(t: str) -> str` | Fold alias spellings to canonical names — mirror of canonicalPgType. |
 | `column` | `(**kwargs) -> ColumnSpec` | `vat_number: str = column(length=100, nullable=False, unique=True)` — |
-| `derive_entity_decl` | `(cls, table: str \| None, schema: str \| None, unique_indexes: list \| None = None) -> EntityDecl` | The derivation — runs at class-definition time inside @entity. Every |
-| `entity` | `(table: str \| None = None, *, schema: str \| None = None, audit_trail: bool = False, unique_indexes: list \| None = None)` | `@entity("customer", schema="crm")` — the class decorator. Derives the |
+| `derive_entity_decl` | `(cls, table: str \| None, schema: str \| None, unique_indexes: list \| None = None, events=None, relation=None) -> EntityDecl` | The derivation — runs at class-definition time inside @entity. Every |
+| `entity` | `(table: str \| None = None, *, schema: str \| None = None, audit_trail: bool = False, unique_indexes: list \| None = None, events=None, relation=None)` | `@entity("customer", schema="crm")` — the class decorator. Derives the |
 | `is_not_column` | `() -> ColumnSpec` | `scratch: str = is_not_column()` — the field is NOT a column, mirror of |
 | `key` | `(**kwargs) -> ColumnSpec` | `uuid: UUID = key(pg_type="uuid")` — the primary key specifier. |
 | `pg_type_from_annotation` | `(annotation) -> str \| None` | Annotation → base pg type — mirror of pgTypeFromAnnotation. |
-| `public_entity` | `(table: str \| None = None)` | `@public_entity("shared_dict")` — declares the entity on the cross-service |
+| `public_entity` | `(table: str \| None = None, *, events=None, relation=None)` | `@public_entity("shared_dict")` — declares the entity on the cross-service |
 
 ## `primebrick_dal.display_template`
 
@@ -60,7 +60,7 @@ Display-template → SQL renderer for join display projections — byte-faithful
 
 entity.py — entity declaration model (python port of the dal-pg semantics).
 
-### `Column(name: str, pg_type: str = 'text', key: bool = False, unique: bool = False, nullable: bool = True, audit: object = False, deletable: object = False, length: Optional[int] = None, default_sql: Optional[str] = None, identity: bool = False, ref_entity: Optional[str] = None, sequence: object = None, iana_of: Optional[str] = None, write_once: bool = False, js_type: Optional[str] = None, field_secured: bool = False, secured_hot: bool = False, personal_data: bool = False, clone: object = False, reason_of: Optional[str] = None, unique_group: object = None, write_mode: Optional[str] = None) -> None`
+### `Column(name: str, pg_type: str = 'text', key: bool = False, unique: bool = False, nullable: bool = True, audit: object = False, deletable: object = False, length: Optional[int] = None, default_sql: Optional[str] = None, identity: bool = False, ref_entity: Optional[str] = None, sequence: object = None, iana_of: Optional[str] = None, write_once: bool = False, js_type: Optional[str] = None, field_secured: bool = False, secured_hot: bool = False, personal_data: bool = False, clone: object = False, reason_of: Optional[str] = None, unique_group: object = None, foreign_key: object = None, write_mode: Optional[str] = None) -> None`
 
 | Member | Signature | Description |
 |--------|-----------|-------------|
@@ -71,7 +71,7 @@ entity.py — entity declaration model (python port of the dal-pg semantics).
 | `is_audit_actor` | `property` | Audit ACTOR columns (`*_by`) — the governed audit.actors vocabulary |
 | `is_audited` | `property` | The `audited` section fact — audit/deletable stamps all carry it. |
 
-### `EntityDecl(entity_class: str, table: str, schema: str, columns: tuple, domain_columns: tuple, audit_trail: bool = False, calculated: object = None, reason_vocabulary_of: object = None, unique_indexes: object = None) -> None`
+### `EntityDecl(entity_class: str, table: str, schema: str, columns: tuple, domain_columns: tuple, audit_trail: bool = False, calculated: object = None, reason_vocabulary_of: object = None, unique_indexes: object = None, events: object = None, relation: object = None) -> None`
 
 The generator-facing entity declaration. `columns` is the canonical ordered inventory; `domain_columns` the declaration-order writable fields (name, note, enabled for the conformance entity).
 
@@ -107,6 +107,7 @@ The governed write path: executor write + by-construction event emission. Mirror
 | `build_draft` | `(*, action: str, entity: str, uuid_value: str, actor: str, version, before, after, delta, entities=None) -> dict` | The event MINUS service/subject — the port stamps both. |
 | `create_delta` | `(after: dict) -> dict` | Every column `{new: v}` — no `old` key, ever (contract shape). |
 | `diff_delta` | `(before: dict, after: dict) -> dict` | Exactly the fields whose values differ, `{old, new}` — audit-stamp |
+| `events_enabled` | `(cfg, action) -> bool` | Mirror of entityEventsEnabled (events.ts:185-191): absent config means |
 
 ## `primebrick_dal.entity_registry`
 
@@ -223,7 +224,7 @@ Common base class for all non-exit exceptions.
 
 ### `WriteColumn(name, pg_type='text', role=None, unique=False, key=False, field_secured=False, reason_of=None, unique_group=None, default_sql=None, seq_bound=None, length=None, write_mode=None)`
 
-### `WriteEntityMeta(entity_class, table, schema, columns, domain_order, audit_trail=True, reason_vocabulary_of=None, unique_indexes=None)`
+### `WriteEntityMeta(entity_class, table, schema, columns, domain_order, audit_trail=True, reason_vocabulary_of=None, unique_indexes=None, relation=None)`
 
 Declaration-order column inventory with audit roles — the python mirror of the reference persistence meta for the write path.
 
